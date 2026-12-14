@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import json
+import time
 import urllib.error
 import urllib.request
 
@@ -10,7 +12,9 @@ import numpy as np
 
 from .io import encode
 
-TIMEOUT = 600
+TIMEOUT = 900
+ATTEMPTS = 3
+RETRY_PAUSE = 2.0
 
 
 class InpaintError(RuntimeError):
@@ -21,20 +25,32 @@ def _b64(image: np.ndarray, suffix: str = ".png") -> str:
     return base64.b64encode(encode(image, suffix)).decode("ascii")
 
 
-def _post(url: str, payload: dict) -> bytes:
+def _post_once(url: str, body: bytes) -> bytes:
     request = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
+        url, data=body, headers={"Content-Type": "application/json"}, method="POST"
     )
-    try:
-        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
-            return response.read()
-    except urllib.error.HTTPError as exc:
-        raise InpaintError(f"{url} returned {exc.code}: {exc.read()[:300]!r}") from exc
-    except urllib.error.URLError as exc:
-        raise InpaintError(f"cannot reach {url}: {exc.reason}") from exc
+    with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+        return response.read()
+
+
+def _post(url: str, payload: dict) -> bytes:
+    body = json.dumps(payload).encode("utf-8")
+    last: Exception | None = None
+
+    for attempt in range(ATTEMPTS):
+        try:
+            return _post_once(url, body)
+        except urllib.error.HTTPError as exc:
+            raise InpaintError(f"{url} returned {exc.code}: {exc.read()[:300]!r}") from exc
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+            # Big responses over the tailnet occasionally drop mid-read. One bad
+            # stage must not abandon the rest of a batch, so retry then give up
+            # with a message the caller can turn into a warning.
+            last = exc
+            if attempt < ATTEMPTS - 1:
+                time.sleep(RETRY_PAUSE * (attempt + 1))
+
+    raise InpaintError(f"{url} failed after {ATTEMPTS} attempts: {last}") from last
 
 
 def _decode(body: bytes, what: str) -> np.ndarray:

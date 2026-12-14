@@ -37,6 +37,10 @@ INPAINT_URL = _local_setting("inpaint_url", "http://127.0.0.1:8080")
 # GFPGAN beat RestoreFormer on the first real print: it rebuilt hair and left far
 # less mould crust on the face. Both are available; see docs/faces.md.
 FACE_PLUGIN = "GFPGAN"
+# Runs last: it cleans grain and softens what the inpainter left behind, and
+# doubles the pixel count. See docs/faces.md for why it goes after the others.
+UPSCALE_PLUGIN = "RealESRGAN"
+UPSCALE_SCALE = 2.0
 
 
 @dataclass
@@ -61,3 +65,8 @@ class Options:
     protect_faces: bool = True
     inpaint_url: str | None = None
     face_plugin: str | None = None
+    upscale_plugin: str | None = None
+    upscale_scale: float = UPSCALE_SCALE
+    # Enlarging is often not wanted on a 600 dpi scan; this runs the cleaner and
+    # then puts the frame back to its original size.
+    upscale_keep_size: bool = False

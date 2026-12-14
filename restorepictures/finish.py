@@ -134,6 +134,25 @@ def restore_one(
             elif options.face_plugin and not faces:
                 result.steps.append("no face detected; face restore skipped")
 
+            if options.upscale_plugin:
+                before = working.shape[:2]
+                try:
+                    working = remote.run_plugin(
+                        options.inpaint_url, options.upscale_plugin, working, scale=options.upscale_scale
+                    )
+                    if options.upscale_keep_size:
+                        working = cv2.resize(
+                            working, (before[1], before[0]), interpolation=cv2.INTER_AREA
+                        )
+                        result.steps.append(f"cleaned with {options.upscale_plugin}, size unchanged")
+                    else:
+                        result.steps.append(
+                            f"enlarged with {options.upscale_plugin} to "
+                            f"{working.shape[1]} x {working.shape[0]}"
+                        )
+                except remote.InpaintError as exc:
+                    result.warnings.append(f"enhance skipped: {exc}")
+
     result.height, result.width = working.shape[:2]
     target = final_dir / f"{stem}.{options.fmt}"
     io.write(working, target, options.quality)

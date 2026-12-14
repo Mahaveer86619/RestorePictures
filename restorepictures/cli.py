@@ -11,6 +11,8 @@ from . import finish, io, review, web
 from .analysis import damage, detect
 from .config import (
     FACE_PLUGIN,
+    UPSCALE_PLUGIN,
+    UPSCALE_SCALE,
     FINAL_DIR,
     INPAINT_URL,
     MASK_DIR,
@@ -55,6 +57,9 @@ def _build_parser() -> argparse.ArgumentParser:
     done.add_argument("--face-plugin", default=FACE_PLUGIN, choices=("RestoreFormer", "GFPGAN"))
     done.add_argument("--no-gpu", action="store_true", help="skip inpainting and face restore entirely")
     done.add_argument("--no-face", action="store_true", help="inpaint, but leave faces as they are")
+    done.add_argument("--enhance", action="store_true", help=f"finish with {UPSCALE_PLUGIN}")
+    done.add_argument("--enhance-scale", type=float, default=UPSCALE_SCALE)
+    done.add_argument("--keep-size", action="store_true", help="enhance without enlarging")
     done.add_argument("--no-protect-faces", action="store_true")
     done.add_argument("--format", dest="fmt", choices=("png", "jpg"), default="png")
     done.add_argument("--quality", type=int, default=95)
@@ -81,6 +86,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
     ui.add_argument("--no-gpu", action="store_true")
+    ui.add_argument("--enhance", action="store_true", help=f"finish with {UPSCALE_PLUGIN} (small gain, ~10s per photo)")
+    ui.add_argument("--enlarge", action="store_true", help="let enhance double the pixel count")
 
 
     ui.add_argument("--host", default=REVIEW_HOST)
@@ -174,6 +181,9 @@ def _restore(args) -> int:
         protect_faces=not args.no_protect_faces,
         inpaint_url=None if args.no_gpu else (args.inpaint_url or None),
         face_plugin=None if (args.no_gpu or args.no_face) else args.face_plugin,
+        upscale_plugin=UPSCALE_PLUGIN if (args.enhance and not args.no_gpu) else None,
+        upscale_scale=args.enhance_scale,
+        upscale_keep_size=args.keep_size,
     )
 
     results = finish.restore_dir(args.input, args.output, args.final, options)
