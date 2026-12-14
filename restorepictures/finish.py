@@ -6,8 +6,9 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from . import crop as cropping
 from . import io, remote
-from .analysis import border, damage, detect, subject
+from .analysis import damage, detect, subject
 from .config import Options
 from .pipeline import apply_steps
 
@@ -22,7 +23,7 @@ class Restored:
     fine_coverage: float = 0.0
     region_coverage: float = 0.0
     protected: float = 0.0
-    trimmed: tuple[int, int, int, int] | None = None
+    cropped: dict | None = None
     steps: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
@@ -56,7 +57,14 @@ def build_protect(image: np.ndarray, stem: str, options: Options) -> tuple[np.nd
     return mask, faces
 
 
-def restore_one(path: Path, options: Options, out_dir: Path, final_dir: Path) -> Restored:
+def restore_one(
+    path: Path, options: Options, out_dir: Path, final_dir: Path, name: str | None = None
+) -> Restored:
+    """Restore one photograph.
+
+    `name` lets a single scan produce several photographs: give each its own name
+    and its own crop, and two prints on one sheet come out as two files.
+    """
     result = Restored(source=path)
 
     source = next(io.load(path), None)
@@ -68,7 +76,16 @@ def restore_one(path: Path, options: Options, out_dir: Path, final_dir: Path) ->
     image = photos[0] if photos else source.image
     if photos:
         result.steps.append(f"cropped {len(photos)} print(s) from the bed")
-    stem = source.stem
+    stem = name or source.stem
+
+    # The scanner already drops the bed, so any white left is part of the picture.
+    # Cropping is the user's call, made in the UI and stored alongside the masks.
+    if options.masks_in is not None:
+        box = cropping.load(options.masks_in, stem)
+        if box is not None:
+            image = box.apply(image)
+            result.cropped = box.as_dict()
+            result.steps.append(f"cropped to {image.shape[1]} x {image.shape[0]} as set in review")
 
     report = damage.build_mask(image)
     result.fine_coverage = report.fine_coverage
@@ -116,12 +133,6 @@ def restore_one(path: Path, options: Options, out_dir: Path, final_dir: Path) ->
                     result.warnings.append(f"face restore skipped: {exc}")
             elif options.face_plugin and not faces:
                 result.steps.append("no face detected; face restore skipped")
-
-    if options.trim_border:
-        working, box = border.trim(working)
-        if box != (0, 0, image.shape[1], image.shape[0]):
-            result.trimmed = box
-            result.steps.append(f"trimmed paper border to {box}")
 
     result.height, result.width = working.shape[:2]
     target = final_dir / f"{stem}.{options.fmt}"

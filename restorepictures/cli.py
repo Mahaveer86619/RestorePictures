@@ -7,7 +7,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from . import finish, io, review
+from . import finish, io, review, web
 from .analysis import damage, detect
 from .config import (
     FACE_PLUGIN,
@@ -56,9 +56,44 @@ def _build_parser() -> argparse.ArgumentParser:
     done.add_argument("--no-gpu", action="store_true", help="skip inpainting and face restore entirely")
     done.add_argument("--no-face", action="store_true", help="inpaint, but leave faces as they are")
     done.add_argument("--no-protect-faces", action="store_true")
-    done.add_argument("--trim", action="store_true", help="trim the paper border (unreliable on stained prints)")
     done.add_argument("--format", dest="fmt", choices=("png", "jpg"), default="png")
     done.add_argument("--quality", type=int, default=95)
+
+    ui = sub.add_parser("ui", help="open the upload, crop, mark and restore interface")
+
+
+    ui.add_argument("--input", type=Path, default=RAW_DIR)
+
+
+    ui.add_argument("--output", type=Path, default=OUT_DIR)
+
+
+    ui.add_argument("--final", type=Path, default=FINAL_DIR)
+
+
+    ui.add_argument("--masks", type=Path, default=MASK_DIR)
+
+
+    ui.add_argument("--inpaint-url", default=INPAINT_URL)
+
+
+    ui.add_argument("--face-plugin", default=FACE_PLUGIN, choices=("RestoreFormer", "GFPGAN"))
+
+
+    ui.add_argument("--no-gpu", action="store_true")
+
+
+    ui.add_argument("--host", default=REVIEW_HOST)
+
+
+    ui.add_argument("--port", type=int, default=REVIEW_PORT)
+
+
+    ui.add_argument("--no-browser", action="store_true")
+
+
+    
+
 
     look = sub.add_parser("review", help="open the mask editor in a browser")
     look.add_argument("--output", type=Path, default=OUT_DIR)
@@ -137,7 +172,6 @@ def _restore(args) -> int:
         fmt=args.fmt,
         quality=args.quality,
         protect_faces=not args.no_protect_faces,
-        trim_border=args.trim,
         inpaint_url=None if args.no_gpu else (args.inpaint_url or None),
         face_plugin=None if (args.no_gpu or args.no_face) else args.face_plugin,
     )
@@ -235,6 +269,22 @@ def main(argv: list[str] | None = None) -> int:
         return _restore(args)
     if args.command == "stage":
         return _stage(args.output, args.masks, args.into)
+    if args.command == "ui":
+
+        options = Options(
+
+            masks_in=args.masks,
+
+            inpaint_url=None if args.no_gpu else (args.inpaint_url or None),
+
+            face_plugin=None if args.no_gpu else args.face_plugin,
+
+        )
+
+        return web.serve(args.input, args.output, args.final, args.masks,
+
+                         options, args.host, args.port, not args.no_browser)
+
     if args.command == "review":
         return review.serve(args.output, args.masks, args.host, args.port, not args.no_browser)
 

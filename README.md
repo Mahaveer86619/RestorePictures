@@ -18,6 +18,17 @@ python -m venv .venv
 ## Use
 
 ```powershell
+.\.venv\Scripts\python.exe -m restorepictures ui
+```
+
+Opens the interface: drop in a batch of scans, crop and mark each one, and watch
+them restore. The queue stays open, so you can keep adding while it works, and
+one sheet holding two photographs can be split into two outputs with **Second
+photo**. See [docs/batches.md](docs/batches.md).
+
+There is a command line too:
+
+```powershell
 # one scan in, one finished photograph out
 .\.venv\Scripts\python.exe -m restorepictures restore
 ```

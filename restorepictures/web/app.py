@@ -1,0 +1,351 @@
+from __future__ import annotations
+
+import json
+import time
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+import cv2
+import numpy as np
+
+from .. import crop as cropping
+from .. import io, remote
+from ..analysis import damage, subject
+from ..config import Options
+from .items import Store, safe_name
+from .jobs import Queue
+
+ASSETS = Path(__file__).resolve().parent / "assets"
+MAX_UPLOAD = 256 * 1024 * 1024
+PREVIEW_MAX = 1400
+
+BLANK_PNG = bytes.fromhex(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+    "0000000d4944415478da6364f80f00010101005a4df6a30000000049454e44ae426082"
+)
+
+
+class Handler(BaseHTTPRequestHandler):
+    store: Store
+    queue: Queue
+    options: Options
+    out_dir: Path
+    final_dir: Path
+
+    server_version = "RestorePictures"
+
+    def log_message(self, *args) -> None:
+        pass
+
+    # ---- plumbing -------------------------------------------------------
+
+    def _send(self, body: bytes, kind: str, code: int = 200) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionAbortedError):
+            pass
+
+    def _json(self, payload, code: int = 200) -> None:
+        self._send(json.dumps(payload).encode("utf-8"), "application/json", code)
+
+    def _fail(self, code: int, message: str) -> None:
+        self._json({"error": message}, code)
+
+    def _body(self) -> bytes | None:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > MAX_UPLOAD:
+            return None
+        return self.rfile.read(length)
+
+    @property
+    def route(self) -> str:
+        return unquote(urlparse(self.path).path)
+
+    # ---- image helpers --------------------------------------------------
+
+    def _source_image(self, name: str) -> np.ndarray | None:
+        path = self.store.path_of(name)
+        if path is None or not path.exists():
+            return None
+        source = next(io.load(path), None)
+        return None if source is None else source.image
+
+    def _preview(self, image: np.ndarray) -> np.ndarray:
+        scale = PREVIEW_MAX / max(image.shape[:2])
+        if scale >= 1:
+            return image
+        return cv2.resize(image, (int(image.shape[1] * scale), int(image.shape[0] * scale)),
+                          interpolation=cv2.INTER_AREA)
+
+    def _auto_masks(self, name: str) -> tuple[np.ndarray, np.ndarray] | None:
+        image = self._source_image(name)
+        if image is None:
+            return None
+        box = cropping.load(self.store.mask_dir, name)
+        if box is not None:
+            image = box.apply(image)
+        report = damage.build_mask(image)
+        protect = subject.protect_mask(image) if self.options.protect_faces else np.zeros(image.shape[:2], np.uint8)
+        return report.region, protect
+
+    # ---- GET ------------------------------------------------------------
+
+    def do_GET(self) -> None:
+        route = self.route
+
+        if route in ("/", "/index.html"):
+            self._send((ASSETS / "index.html").read_bytes(), "text/html; charset=utf-8")
+            return
+        if route == "/app.js":
+            self._send((ASSETS / "app.js").read_bytes(), "text/javascript; charset=utf-8")
+            return
+        if route == "/style.css":
+            self._send((ASSETS / "style.css").read_bytes(), "text/css; charset=utf-8")
+            return
+
+        if route == "/api/state":
+            self._json(self._state())
+            return
+
+        if route == "/api/health":
+            url = self.options.inpaint_url
+            self._json({"url": url, "reachable": bool(url) and remote.available(url),
+                        "face_plugin": self.options.face_plugin})
+            return
+
+        for prefix, kind in (("/api/source/", "source"), ("/api/final/", "final"),
+                             ("/api/mask/", "mask"), ("/api/protect/", "protect")):
+            if route.startswith(prefix):
+                self._serve_image(route[len(prefix):], kind)
+                return
+
+        self._fail(404, "no such page")
+
+    def _state(self) -> dict:
+        snapshot = self.queue.snapshot()
+        by_name = {j["name"]: j for j in snapshot["jobs"]}
+
+        items = []
+        for item in self.store.items.values():
+            box = cropping.load(self.store.mask_dir, item.name)
+            final = self.final_dir / f"{item.name}.{self.options.fmt}"
+            items.append({
+                **item.as_dict(),
+                "crop": box.as_dict() if box else None,
+                "hasMask": (self.store.mask_dir / f"{item.name}_mask.png").exists(),
+                "hasProtect": (self.store.mask_dir / f"{item.name}_protect.png").exists(),
+                "hasFinal": final.exists(),
+                "job": by_name.get(item.name),
+            })
+        items.sort(key=lambda i: (i["created"], i["name"]))
+        return {"items": items, "queue": snapshot}
+
+    def _serve_image(self, name: str, kind: str) -> None:
+        name = safe_name(name.split("?")[0])
+        wants_auto = "auto=1" in self.path
+
+        if kind == "source":
+            image = self._source_image(name)
+            if image is None:
+                self._fail(404, "scan not found")
+                return
+            self._send(io.encode(self._preview(image), ".jpg", 88), "image/jpeg")
+            return
+
+        if kind == "final":
+            target = self.final_dir / f"{name}.{self.options.fmt}"
+            if not target.exists():
+                self._fail(404, "not processed yet")
+                return
+            image = io.read(target)
+            self._send(io.encode(self._preview(image), ".jpg", 90), "image/jpeg")
+            return
+
+        edited = self.store.mask_dir / f"{name}_{'mask' if kind == 'mask' else 'protect'}.png"
+        if edited.exists() and not wants_auto:
+            self._send(edited.read_bytes(), "image/png")
+            return
+
+        auto = self._auto_masks(name)
+        if auto is None:
+            self._send(BLANK_PNG, "image/png")
+            return
+        region, protect = auto
+        self._send(io.encode(region if kind == "mask" else protect, ".png"), "image/png")
+
+    # ---- POST -----------------------------------------------------------
+
+    def do_POST(self) -> None:
+        route = self.route
+
+        if route.startswith("/api/upload/"):
+            self._upload(route[len("/api/upload/"):])
+            return
+
+        for prefix, handler in (
+            ("/api/mask/", lambda n: self._save_layer(n, "_mask.png")),
+            ("/api/protect/", lambda n: self._save_layer(n, "_protect.png")),
+            ("/api/crop/", self._save_crop),
+            ("/api/submit/", self._submit),
+            ("/api/cancel/", self._cancel),
+            ("/api/duplicate/", self._duplicate),
+            ("/api/delete/", self._delete),
+        ):
+            if route.startswith(prefix):
+                handler(safe_name(route[len(prefix):]))
+                return
+
+        if route == "/api/submit-all":
+            self._submit_all()
+            return
+        if route == "/api/clear-finished":
+            self._json({"cleared": self.queue.clear_finished()})
+            return
+
+        self._fail(404, "no such action")
+
+    def _upload(self, filename: str) -> None:
+        body = self._body()
+        if body is None:
+            self._fail(413, "empty or oversized upload")
+            return
+
+        clean = safe_name(Path(filename).stem) + Path(filename).suffix.lower()
+        target = self.store.raw_dir / clean
+        counter = 2
+        while target.exists():
+            target = self.store.raw_dir / f"{Path(clean).stem}_{counter}{Path(clean).suffix}"
+            counter += 1
+
+        self.store.raw_dir.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(body)
+
+        if next(io.load(target), None) is None:
+            target.unlink(missing_ok=True)
+            self._fail(400, f"{filename} is not an image this can read")
+            return
+
+        item = self.store.add(target.name, time.time())
+        self._json({"item": item.as_dict()})
+
+    def _save_layer(self, name: str, suffix: str) -> None:
+        if name not in self.store.items:
+            self._fail(404, "unknown item")
+            return
+        body = self._body()
+        if body is None:
+            self._fail(413, "empty or oversized mask")
+            return
+        self.store.mask_dir.mkdir(parents=True, exist_ok=True)
+        (self.store.mask_dir / f"{name}{suffix}").write_bytes(body)
+        self._json({"saved": True})
+
+    def _save_crop(self, name: str) -> None:
+        if name not in self.store.items:
+            self._fail(404, "unknown item")
+            return
+        body = self._body()
+        try:
+            payload = json.loads((body or b"{}").decode("utf-8"))
+        except ValueError:
+            self._fail(400, "bad crop")
+            return
+
+        if payload.get("clear"):
+            cropping.clear(self.store.mask_dir, name)
+            self._json({"crop": None})
+            return
+
+        try:
+            box = cropping.Box(int(payload["x"]), int(payload["y"]),
+                               int(payload["width"]), int(payload["height"]))
+        except (KeyError, TypeError, ValueError):
+            self._fail(400, "crop needs x, y, width and height")
+            return
+
+        image = self._source_image(name)
+        if image is None:
+            self._fail(404, "scan not found")
+            return
+        box = box.clamp(image.shape[:2])
+        cropping.save(self.store.mask_dir, name, box)
+        # A new crop invalidates masks painted against the old frame.
+        for suffix in ("_mask.png", "_protect.png"):
+            (self.store.mask_dir / f"{name}{suffix}").unlink(missing_ok=True)
+        self._json({"crop": box.as_dict()})
+
+    def _submit(self, name: str) -> None:
+        path = self.store.path_of(name)
+        if path is None:
+            self._fail(404, "unknown item")
+            return
+        job, created = self.queue.submit(name, path)
+        self._json({"queued": created, "job": job.name})
+
+    def _submit_all(self) -> None:
+        queued = 0
+        for item in list(self.store.items.values()):
+            final = self.final_dir / f"{item.name}.{self.options.fmt}"
+            if final.exists():
+                continue
+            path = self.store.path_of(item.name)
+            if path is None:
+                continue
+            _, created = self.queue.submit(item.name, path)
+            queued += int(created)
+        self._json({"queued": queued})
+
+    def _cancel(self, name: str) -> None:
+        self._json({"cancelled": self.queue.cancel(name)})
+
+    def _duplicate(self, name: str) -> None:
+        item = self.store.duplicate(name)
+        if item is None:
+            self._fail(404, "unknown item")
+            return
+        self._json({"item": item.as_dict()})
+
+    def _delete(self, name: str) -> None:
+        self.queue.cancel(name)
+        self.queue.forget(name)
+        self._json({"deleted": self.store.remove(name)})
+
+
+def serve(raw_dir: Path, out_dir: Path, final_dir: Path, mask_dir: Path,
+          options: Options, host: str, port: int, open_browser: bool = True) -> int:
+    for directory in (raw_dir, out_dir, final_dir, mask_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+
+    store = Store(raw_dir=raw_dir, mask_dir=mask_dir)
+    store.load()
+
+    Handler.store = store
+    Handler.queue = Queue(options, out_dir, final_dir)
+    Handler.options = options
+    Handler.out_dir = out_dir
+    Handler.final_dir = final_dir
+
+    server = ThreadingHTTPServer((host, port), Handler)
+    url = f"http://{host}:{port}/"
+    print(f"RestorePictures UI on {url}")
+    print(f"  scans     {raw_dir}")
+    print(f"  finished  {final_dir}")
+    print(f"  inpainter {options.inpaint_url or 'disabled'}")
+    print("Ctrl+C to stop")
+
+    if open_browser:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nstopped")
+    finally:
+        server.server_close()
+    return 0

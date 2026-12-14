@@ -41,8 +41,5 @@ class Options:
 
     # Finishing, used by the `restore` flow.
     protect_faces: bool = True
-    # Off by default: on a stained print the paper margin is not separable from
-    # sunlit content. See docs/border.md.
-    trim_border: bool = False
     inpaint_url: str | None = None
     face_plugin: str | None = None
