@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import webbrowser
 from dataclasses import dataclass
@@ -11,6 +12,11 @@ from ..io import writer
 
 ASSETS = Path(__file__).resolve().parent / "assets"
 MAX_UPLOAD = 64 * 1024 * 1024
+
+# 1x1 black PNG, stretched by the editor when a layer does not exist yet.
+BLANK_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+)
 
 
 @dataclass
@@ -98,38 +104,47 @@ class Handler(BaseHTTPRequestHandler):
             self._send(entry.image.read_bytes(), kind)
             return
 
-        if self.path.startswith("/mask/"):
-            entry = self._lookup("/mask/")
+        for prefix, suffix in (("/mask/", "_mask.png"), ("/protect/", "_protect.png")):
+            if not self.path.startswith(prefix):
+                continue
+            entry = self._lookup(prefix)
             if entry is None:
-                self._fail(404, "unknown mask")
+                self._fail(404, "unknown photo")
                 return
-            edited = self.mask_dir / f"{entry.stem}_mask.png"
+
+            auto = entry.auto_mask.parent / f"{entry.stem}{suffix}"
+            edited = self.mask_dir / f"{entry.stem}{suffix}"
             wants_auto = "auto=1" in self.path
-            source = entry.auto_mask if wants_auto or not edited.exists() else edited
+            source = edited if (edited.exists() and not wants_auto) else auto
+            if not source.exists():
+                # No protect layer yet is normal; hand back an empty one.
+                self._send(BLANK_PNG, "image/png")
+                return
             self._send(source.read_bytes(), "image/png")
             return
 
         self._fail(404, "not found")
 
     def do_POST(self) -> None:
-        if not self.path.startswith("/save/"):
-            self._fail(404, "not found")
+        for prefix, suffix in (("/save/", "_mask.png"), ("/save-protect/", "_protect.png")):
+            if not self.path.startswith(prefix):
+                continue
+            entry = self._lookup(prefix)
+            if entry is None:
+                self._fail(404, "unknown photo")
+                return
+
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0 or length > MAX_UPLOAD:
+                self._fail(413, "bad length")
+                return
+
+            self.mask_dir.mkdir(parents=True, exist_ok=True)
+            (self.mask_dir / f"{entry.stem}{suffix}").write_bytes(self.rfile.read(length))
+            self._send(b"ok", "text/plain")
             return
 
-        entry = self._lookup("/save/")
-        if entry is None:
-            self._fail(404, "unknown photo")
-            return
-
-        length = int(self.headers.get("Content-Length") or 0)
-        if length <= 0 or length > MAX_UPLOAD:
-            self._fail(413, "bad length")
-            return
-
-        self.mask_dir.mkdir(parents=True, exist_ok=True)
-        target = self.mask_dir / f"{entry.stem}_mask.png"
-        target.write_bytes(self.rfile.read(length))
-        self._send(b"ok", "text/plain")
+        self._fail(404, "not found")
 
 
 def serve(out_dir: Path, mask_dir: Path, host: str, port: int, open_browser: bool = True) -> int:

@@ -3,6 +3,9 @@ __pycache__/
 *.pyc
 .pytest_cache/
 
+# Downloaded model weights.
+models/
+
 # Family photographs stay on disk, never in the repo.
 raw-input/*
 processed-output/*

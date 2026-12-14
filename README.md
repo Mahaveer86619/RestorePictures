@@ -18,18 +18,30 @@ python -m venv .venv
 ## Use
 
 ```powershell
-# restore everything in raw-input/
-.\.venv\Scripts\python.exe -m restorepictures process
-
-# paint the mask by hand in a browser, saved to masks/
-.\.venv\Scripts\python.exe -m restorepictures review
-
-# re-run; hand-edited masks win
-.\.venv\Scripts\python.exe -m restorepictures process
-
-# lay out image/mask pairs for the inpainter
-.\.venv\Scripts\python.exe -m restorepictures stage
+# one scan in, one finished photograph out
+.\.venv\Scripts\python.exe -m restorepictures restore
 ```
+
+That runs everything: crop, damage detection, face protection, local repair,
+LaMa inpainting on the GPU box, and GFPGAN on the faces. Finished images land in
+`processed-output/final/`.
+
+To correct what the detector got wrong, paint it and run again:
+
+```powershell
+.\.venv\Scripts\python.exe -m restorepictures review   # red = damage, green = protect
+.\.venv\Scripts\python.exe -m restorepictures restore
+```
+
+Useful flags on `restore`:
+
+| Flag | Effect |
+| --- | --- |
+| `--no-gpu` | local stages only, leave the mould |
+| `--no-face` | inpaint, but keep the real damaged face |
+| `--face-plugin RestoreFormer` | the other face model |
+| `--trim` | trim the paper margin (off by default, see docs/border.md) |
+| `--no-protect-faces` | do not auto-protect detected faces |
 
 Other commands: `analyse` for a damage report, `inspect` for what is inside a
 scan file, `compare` for a before/after strip.

@@ -7,9 +7,19 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from . import io, review
+from . import finish, io, review
 from .analysis import damage, detect
-from .config import MASK_DIR, OUT_DIR, RAW_DIR, REVIEW_HOST, REVIEW_PORT, Options
+from .config import (
+    FACE_PLUGIN,
+    FINAL_DIR,
+    INPAINT_URL,
+    MASK_DIR,
+    OUT_DIR,
+    RAW_DIR,
+    REVIEW_HOST,
+    REVIEW_PORT,
+    Options,
+)
 from .pipeline import apply_steps, process_dir
 
 COMPARE_HEIGHT = 700
@@ -35,6 +45,20 @@ def _build_parser() -> argparse.ArgumentParser:
     run.add_argument("--contrast", action="store_true", help="local contrast; harsh on damaged prints")
     run.add_argument("--sharpen", action="store_true", help="unsharp mask; harsh on damaged prints")
     run.add_argument("--denoise", action="store_true", help="slow; only helps genuinely grainy scans")
+
+    done = sub.add_parser("restore", help="scan in, finished photograph out")
+    done.add_argument("--input", type=Path, default=RAW_DIR)
+    done.add_argument("--output", type=Path, default=OUT_DIR, help="working files")
+    done.add_argument("--final", type=Path, default=FINAL_DIR, help="finished images")
+    done.add_argument("--masks", type=Path, default=MASK_DIR)
+    done.add_argument("--inpaint-url", default=INPAINT_URL, help="IOPaint server base URL")
+    done.add_argument("--face-plugin", default=FACE_PLUGIN, choices=("RestoreFormer", "GFPGAN"))
+    done.add_argument("--no-gpu", action="store_true", help="skip inpainting and face restore entirely")
+    done.add_argument("--no-face", action="store_true", help="inpaint, but leave faces as they are")
+    done.add_argument("--no-protect-faces", action="store_true")
+    done.add_argument("--trim", action="store_true", help="trim the paper border (unreliable on stained prints)")
+    done.add_argument("--format", dest="fmt", choices=("png", "jpg"), default="png")
+    done.add_argument("--quality", type=int, default=95)
 
     look = sub.add_parser("review", help="open the mask editor in a browser")
     look.add_argument("--output", type=Path, default=OUT_DIR)
@@ -101,6 +125,39 @@ def _analyse(paths: list[Path]) -> int:
         print(f"  total         {report.total_coverage:6.2%}")
         print(f"  verdict       {report.verdict}")
     return 0
+
+
+def _restore(args) -> int:
+    if not args.input.exists():
+        print(f"input directory not found: {args.input}", file=sys.stderr)
+        return 1
+
+    options = Options(
+        masks_in=args.masks,
+        fmt=args.fmt,
+        quality=args.quality,
+        protect_faces=not args.no_protect_faces,
+        trim_border=args.trim,
+        inpaint_url=None if args.no_gpu else (args.inpaint_url or None),
+        face_plugin=None if (args.no_gpu or args.no_face) else args.face_plugin,
+    )
+
+    results = finish.restore_dir(args.input, args.output, args.final, options)
+    if not results:
+        print(f"no scans found in {args.input}")
+        return 1
+
+    failed = False
+    for result in results:
+        print(f"\n{result.source.name}")
+        for step in result.steps:
+            print(f"  - {step}")
+        for warning in result.warnings:
+            print(f"  ! {warning}", file=sys.stderr)
+            failed = True
+        if result.final:
+            print(f"  => {result.final}  ({result.width} x {result.height})")
+    return 1 if failed else 0
 
 
 def _stage(out_dir: Path, mask_dir: Path, into: Path) -> int:
@@ -174,6 +231,8 @@ def main(argv: list[str] | None = None) -> int:
         return _analyse(args.paths)
     if args.command == "compare":
         return _compare(args.path, args.output, Options())
+    if args.command == "restore":
+        return _restore(args)
     if args.command == "stage":
         return _stage(args.output, args.masks, args.into)
     if args.command == "review":

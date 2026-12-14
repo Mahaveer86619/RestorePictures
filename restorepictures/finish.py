@@ -1,0 +1,134 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from . import io, remote
+from .analysis import border, damage, detect, subject
+from .config import Options
+from .pipeline import apply_steps
+
+
+@dataclass
+class Restored:
+    source: Path
+    final: Path | None = None
+    width: int = 0
+    height: int = 0
+    faces: int = 0
+    fine_coverage: float = 0.0
+    region_coverage: float = 0.0
+    protected: float = 0.0
+    trimmed: tuple[int, int, int, int] | None = None
+    steps: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+def _load_overlay(path: Path, shape: tuple[int, int]) -> np.ndarray | None:
+    mask = io.read(path, flags=cv2.IMREAD_GRAYSCALE)
+    if mask is None:
+        return None
+    if mask.shape[:2] != shape:
+        mask = cv2.resize(mask, (shape[1], shape[0]), interpolation=cv2.INTER_NEAREST)
+    return (mask > 127).astype(np.uint8) * 255
+
+
+def build_protect(image: np.ndarray, stem: str, options: Options) -> tuple[np.ndarray, int]:
+    """Union of detected faces and any hand-painted protection."""
+    height, width = image.shape[:2]
+    mask = np.zeros((height, width), np.uint8)
+    faces = 0
+
+    if options.protect_faces:
+        found = subject.find_faces(image)
+        faces = len(found)
+        if found:
+            mask = subject.protect_mask(image)
+
+    if options.masks_in is not None:
+        hand = _load_overlay(options.masks_in / f"{stem}_protect.png", (height, width))
+        if hand is not None:
+            mask = np.maximum(mask, hand)
+
+    return mask, faces
+
+
+def restore_one(path: Path, options: Options, out_dir: Path, final_dir: Path) -> Restored:
+    result = Restored(source=path)
+
+    source = next(io.load(path), None)
+    if source is None:
+        result.warnings.append("no image inside the file")
+        return result
+
+    photos = detect.find_photos(source.image) if options.split else []
+    image = photos[0] if photos else source.image
+    if photos:
+        result.steps.append(f"cropped {len(photos)} print(s) from the bed")
+    stem = source.stem
+
+    report = damage.build_mask(image)
+    result.fine_coverage = report.fine_coverage
+    result.region_coverage = report.region_coverage
+    result.steps.append(f"damage found: fine {report.fine_coverage:.1%}, regions {report.region_coverage:.1%}")
+
+    hand = _load_overlay((options.masks_in or Path()) / f"{stem}_mask.png", image.shape[:2])
+    if hand is not None:
+        report.region = hand
+        result.steps.append("using hand-edited damage mask")
+
+    protect, faces = build_protect(image, stem, options)
+    result.faces = faces
+    if protect.any():
+        keep = np.greater(protect, 127)
+        report.region[keep] = 0
+        report.fine[keep] = 0
+        result.protected = float(keep.sum()) / keep.size
+        result.steps.append(f"protected {result.protected:.1%} ({faces} face(s) + hand-painted)")
+
+    working = damage.repair_fine(image, report) if options.repair else image
+    working = apply_steps(working, options)
+    result.steps.append("fine damage inpainted, tone corrected")
+
+    io.write(working, out_dir / f"{stem}.{options.fmt}", options.quality)
+    io.write(report.region, out_dir / f"{stem}_mask.png")
+    io.write(protect, out_dir / f"{stem}_protect.png")
+    io.write(damage.overlay(image, report), out_dir / f"{stem}_overlay.jpg", 88)
+
+    if options.inpaint_url:
+        if not remote.available(options.inpaint_url):
+            result.warnings.append(f"inpaint server unreachable at {options.inpaint_url}; mould left in place")
+        else:
+            try:
+                working = remote.inpaint(options.inpaint_url, working, report.region)
+                result.steps.append(f"mould inpainted by the server at {options.inpaint_url}")
+            except remote.InpaintError as exc:
+                result.warnings.append(str(exc))
+
+            if options.face_plugin and faces:
+                try:
+                    working = remote.run_plugin(options.inpaint_url, options.face_plugin, working)
+                    result.steps.append(f"faces restored with {options.face_plugin}")
+                except remote.InpaintError as exc:
+                    result.warnings.append(f"face restore skipped: {exc}")
+            elif options.face_plugin and not faces:
+                result.steps.append("no face detected; face restore skipped")
+
+    if options.trim_border:
+        working, box = border.trim(working)
+        if box != (0, 0, image.shape[1], image.shape[0]):
+            result.trimmed = box
+            result.steps.append(f"trimmed paper border to {box}")
+
+    result.height, result.width = working.shape[:2]
+    target = final_dir / f"{stem}.{options.fmt}"
+    io.write(working, target, options.quality)
+    result.final = target
+    return result
+
+
+def restore_dir(in_dir: Path, out_dir: Path, final_dir: Path, options: Options) -> list[Restored]:
+    return [restore_one(p, options, out_dir, final_dir) for p in io.discover(in_dir)]

@@ -32,7 +32,8 @@
   <select id="pick"></select>
   <div class="sep"></div>
   <div class="group">
-    <button id="paint" class="on">Paint</button>
+    <button id="paint" class="on">Damage</button>
+    <button id="protect">Protect</button>
     <button id="erase">Erase</button>
   </div>
   <div class="group">
@@ -59,15 +60,22 @@
   </div>
 </div>
 <p class="hint">
-  Paint over the damage the detector missed, erase where it over-reached.
-  <kbd>[</kbd> <kbd>]</kbd> brush size &middot; <kbd>E</kbd> erase &middot; <kbd>B</kbd> paint &middot;
-  <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo &middot; <kbd>Ctrl</kbd>+<kbd>S</kbd> save
+  <b style="color:#ff4040">Damage</b> is replaced by the inpainter.
+  <b style="color:#40d070">Protect</b> is never touched &mdash; use it on faces and anything intact.
+  <br>
+  <kbd>[</kbd> <kbd>]</kbd> brush size &middot; <kbd>B</kbd> damage &middot; <kbd>P</kbd> protect &middot;
+  <kbd>E</kbd> erase &middot; <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo &middot; <kbd>Ctrl</kbd>+<kbd>S</kbd> save
 </p>
 
 <script>
 const PHOTOS = window.__PHOTOS__;
 const el = id => document.getElementById(id);
 const stage = el('stage'), photo = el('photo'), canvas = el('mask'), ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+const LAYERS = {
+  paint:   { colour: [255, 32, 32], kind: 'mask' },
+  protect: { colour: [40, 208, 112], kind: 'protect' },
+};
 
 let current = null, painting = false, mode = 'paint', brush = 60, history = [], dirty = false;
 
@@ -85,28 +93,40 @@ function render() {
   canvas.style.opacity = el('alpha').value / 100;
 }
 
-async function loadMask(src) {
+function readLayer(src) {
   return new Promise(resolve => {
     const img = new Image();
     img.onload = () => {
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
       const off = document.createElement('canvas');
       off.width = canvas.width; off.height = canvas.height;
       const octx = off.getContext('2d', { willReadFrequently: true });
       octx.drawImage(img, 0, 0, canvas.width, canvas.height);
-      // Mask files are white-on-black; show them as a red wash instead.
-      const d = octx.getImageData(0, 0, canvas.width, canvas.height);
-      const p = d.data;
-      for (let i = 0; i < p.length; i += 4) {
-        const on = p[i] > 127;
-        p[i] = 255; p[i+1] = 32; p[i+2] = 32; p[i+3] = on ? 255 : 0;
-      }
-      ctx.putImageData(d, 0, 0);
-      resolve();
+      resolve(octx.getImageData(0, 0, canvas.width, canvas.height));
     };
-    img.onerror = () => resolve();
-    img.src = src + '?t=' + Date.now();
+    img.onerror = () => resolve(null);
+    img.src = src + (src.includes('?') ? '&' : '?') + 't=' + Date.now();
   });
+}
+
+// Both layers share one canvas and are told apart by colour on save.
+async function loadLayers(stem, auto) {
+  const suffix = auto ? '?auto=1' : '';
+  const [dmg, prot] = await Promise.all([
+    readLayer(`/mask/${stem}${suffix}`),
+    readLayer(`/protect/${stem}${suffix}`),
+  ]);
+
+  const out = ctx.createImageData(canvas.width, canvas.height);
+  for (let i = 0; i < out.data.length; i += 4) {
+    if (prot && prot.data[i] > 127) {
+      const c = LAYERS.protect.colour;
+      out.data[i] = c[0]; out.data[i+1] = c[1]; out.data[i+2] = c[2]; out.data[i+3] = 255;
+    } else if (dmg && dmg.data[i] > 127) {
+      const c = LAYERS.paint.colour;
+      out.data[i] = c[0]; out.data[i+1] = c[1]; out.data[i+2] = c[2]; out.data[i+3] = 255;
+    }
+  }
+  ctx.putImageData(out, 0, 0);
 }
 
 async function select(stem) {
@@ -116,7 +136,7 @@ async function select(stem) {
   status(`${item.width}×${item.height} · auto ${item.region} region / ${item.fine} fine`);
   await new Promise(r => { photo.onload = r; photo.src = `/image/${stem}?t=${Date.now()}`; });
   canvas.width = item.width; canvas.height = item.height;
-  await loadMask(`/mask/${stem}`);
+  await loadLayers(stem, false);
   render();
 }
 
@@ -129,8 +149,9 @@ function pos(ev) {
 }
 
 function dab(p) {
-  ctx.globalCompositeOperation = mode === 'paint' ? 'source-over' : 'destination-out';
-  ctx.fillStyle = 'rgba(255,32,32,1)';
+  const layer = LAYERS[mode];
+  ctx.globalCompositeOperation = layer ? 'source-over' : 'destination-out';
+  if (layer) ctx.fillStyle = `rgba(${layer.colour.join(',')},1)`;
   ctx.beginPath();
   ctx.arc(p.x, p.y, brush / 2, 0, Math.PI * 2);
   ctx.fill();
@@ -146,33 +167,54 @@ stage.addEventListener('pointerdown', e => {
 stage.addEventListener('pointermove', e => { if (painting) dab(pos(e)); });
 stage.addEventListener('pointerup', e => { painting = false; stage.releasePointerCapture(e.pointerId); });
 
-el('paint').onclick = () => { mode = 'paint'; el('paint').classList.add('on'); el('erase').classList.remove('on'); };
-el('erase').onclick = () => { mode = 'erase'; el('erase').classList.add('on'); el('paint').classList.remove('on'); };
+function setMode(next) {
+  mode = next;
+  for (const id of ['paint', 'protect', 'erase']) el(id).classList.toggle('on', id === next);
+}
+el('paint').onclick = () => setMode('paint');
+el('protect').onclick = () => setMode('protect');
+el('erase').onclick = () => setMode('erase');
 el('size').oninput = e => { brush = +e.target.value; el('sizeV').textContent = brush; };
 el('alpha').oninput = render;
 el('undo').onclick = () => { const s = history.pop(); if (s) ctx.putImageData(s, 0, 0); };
 el('clear').onclick = () => { pushHistory(); ctx.clearRect(0, 0, canvas.width, canvas.height); dirty = true; };
-el('auto').onclick = async () => { pushHistory(); await loadMask(`/mask/${current.stem}?auto=1`); dirty = true; };
+el('auto').onclick = async () => { pushHistory(); await loadLayers(current.stem, true); dirty = true; };
 
-async function save() {
-  if (!current) return;
-  status('saving…');
-  // Flatten the red wash back to the white-on-black the pipeline expects.
+// Split the coloured wash back into the two white-on-black files the pipeline reads.
+async function layerBlob(src, want) {
   const off = document.createElement('canvas');
   off.width = canvas.width; off.height = canvas.height;
   const octx = off.getContext('2d');
-  const src = ctx.getImageData(0, 0, canvas.width, canvas.height);
   const dst = octx.createImageData(canvas.width, canvas.height);
+  const target = LAYERS[want].colour;
   for (let i = 0; i < src.data.length; i += 4) {
-    const on = src.data[i + 3] > 127 ? 255 : 0;
+    const near = src.data[i + 3] > 127
+      && Math.abs(src.data[i] - target[0]) < 60
+      && Math.abs(src.data[i + 1] - target[1]) < 60
+      && Math.abs(src.data[i + 2] - target[2]) < 60;
+    const on = near ? 255 : 0;
     dst.data[i] = dst.data[i+1] = dst.data[i+2] = on;
     dst.data[i+3] = 255;
   }
   octx.putImageData(dst, 0, 0);
-  const blob = await new Promise(r => off.toBlob(r, 'image/png'));
-  const res = await fetch(`/save/${current.stem}`, { method: 'POST', body: blob });
-  if (res.ok) { dirty = false; status('saved to masks/', true); }
-  else status('save failed: ' + res.status);
+  return new Promise(r => off.toBlob(r, 'image/png'));
+}
+
+async function save() {
+  if (!current) return;
+  status('saving…');
+  const src = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  try {
+    for (const [want, path] of [['paint', 'save'], ['protect', 'save-protect']]) {
+      const blob = await layerBlob(src, want);
+      const res = await fetch(`/${path}/${current.stem}`, { method: 'POST', body: blob });
+      if (!res.ok) throw new Error(`${path} ${res.status}`);
+    }
+    dirty = false;
+    status('saved damage + protect to masks/', true);
+  } catch (e) {
+    status('save failed: ' + e.message);
+  }
 }
 el('save').onclick = save;
 
@@ -181,8 +223,9 @@ addEventListener('keydown', e => {
   if (e.ctrlKey && e.key === 'z') { e.preventDefault(); el('undo').click(); return; }
   if (e.key === '[') { el('size').value = Math.max(4, brush - 10); el('size').oninput({target: el('size')}); }
   if (e.key === ']') { el('size').value = Math.min(300, brush + 10); el('size').oninput({target: el('size')}); }
-  if (e.key.toLowerCase() === 'e') el('erase').click();
-  if (e.key.toLowerCase() === 'b') el('paint').click();
+  if (e.key.toLowerCase() === 'e') setMode('erase');
+  if (e.key.toLowerCase() === 'b') setMode('paint');
+  if (e.key.toLowerCase() === 'p') setMode('protect');
 });
 
 addEventListener('beforeunload', e => { if (dirty) { e.preventDefault(); e.returnValue = ''; } });
