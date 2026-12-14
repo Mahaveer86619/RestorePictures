@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+
+# Family photographs stay on disk, never in the repo.
+raw/*
+processed/*
+!raw/.gitkeep
+!processed/.gitkeep
