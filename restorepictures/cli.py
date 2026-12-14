@@ -7,10 +7,11 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from . import damage, detect, ingest
-from .pipeline import Options, apply_steps, process_dir
+from . import io, review
+from .analysis import damage, detect
+from .config import MASK_DIR, OUT_DIR, RAW_DIR, REVIEW_HOST, REVIEW_PORT, Options
+from .pipeline import apply_steps, process_dir
 
-ROOT = Path(__file__).resolve().parent.parent
 COMPARE_HEIGHT = 700
 
 
@@ -19,12 +20,13 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     run = sub.add_parser("process", help="restore every scan in the input directory")
-    run.add_argument("--input", type=Path, default=ROOT / "raw")
-    run.add_argument("--output", type=Path, default=ROOT / "processed")
-    run.add_argument("--masks", type=Path, default=None, help="directory of hand-edited <stem>_mask.png")
+    run.add_argument("--input", type=Path, default=RAW_DIR)
+    run.add_argument("--output", type=Path, default=OUT_DIR)
+    run.add_argument("--masks", type=Path, default=MASK_DIR, help="hand-edited masks to prefer")
+    run.add_argument("--ignore-masks", action="store_true", help="use auto masks even if edited ones exist")
     run.add_argument("--format", dest="fmt", choices=("png", "jpg"), default="png")
     run.add_argument("--quality", type=int, default=95, help="JPEG quality when --format jpg")
-    run.add_argument("--no-split", action="store_true", help="keep the full page instead of cropping photos out")
+    run.add_argument("--no-split", action="store_true", help="keep the whole page, skip photo detection")
     run.add_argument("--no-repair", action="store_true", help="skip inpainting of fine damage")
     run.add_argument("--no-dust", action="store_true")
     run.add_argument("--no-fade", action="store_true")
@@ -34,6 +36,18 @@ def _build_parser() -> argparse.ArgumentParser:
     run.add_argument("--sharpen", action="store_true", help="unsharp mask; harsh on damaged prints")
     run.add_argument("--denoise", action="store_true", help="slow; only helps genuinely grainy scans")
 
+    look = sub.add_parser("review", help="open the mask editor in a browser")
+    look.add_argument("--output", type=Path, default=OUT_DIR)
+    look.add_argument("--masks", type=Path, default=MASK_DIR)
+    look.add_argument("--host", default=REVIEW_HOST)
+    look.add_argument("--port", type=int, default=REVIEW_PORT)
+    look.add_argument("--no-browser", action="store_true")
+
+    stage = sub.add_parser("stage", help="lay out image/mask pairs for a learned inpainter")
+    stage.add_argument("--output", type=Path, default=OUT_DIR)
+    stage.add_argument("--masks", type=Path, default=MASK_DIR)
+    stage.add_argument("--into", type=Path, default=OUT_DIR / "staged")
+
     show = sub.add_parser("inspect", help="report what a scan file contains")
     show.add_argument("path", type=Path)
 
@@ -42,13 +56,13 @@ def _build_parser() -> argparse.ArgumentParser:
 
     diff = sub.add_parser("compare", help="write a side-by-side of raw crop versus restored")
     diff.add_argument("path", type=Path)
-    diff.add_argument("--output", type=Path, default=ROOT / "processed" / "compare.jpg")
+    diff.add_argument("--output", type=Path, default=OUT_DIR / "compare.jpg")
 
     return parser
 
 
 def _first_photo(path: Path) -> np.ndarray | None:
-    source = next(ingest.load(path), None)
+    source = next(io.load(path), None)
     if source is None:
         return None
     photos = detect.find_photos(source.image)
@@ -59,7 +73,7 @@ def _inspect(path: Path) -> int:
     if not path.exists():
         print(f"not found: {path}", file=sys.stderr)
         return 1
-    for source in ingest.load(path):
+    for source in io.load(path):
         height, width = source.image.shape[:2]
         print(f"{source.stem}: {width} x {height} px ({width * height / 1e6:.1f} MP)")
         for dpi in (300, 600):
@@ -68,13 +82,13 @@ def _inspect(path: Path) -> int:
 
 
 def _analyse(paths: list[Path]) -> int:
-    missing = [p for p in paths if not p.exists()]
-    for p in missing:
-        print(f"not found: {p}", file=sys.stderr)
-    if len(missing) == len(paths):
+    present = [p for p in paths if p.exists()]
+    for missing in (p for p in paths if not p.exists()):
+        print(f"not found: {missing}", file=sys.stderr)
+    if not present:
         return 1
 
-    for path in (p for p in paths if p.exists()):
+    for path in present:
         photo = _first_photo(path)
         if photo is None:
             print(f"{path.name}: no image inside", file=sys.stderr)
@@ -82,10 +96,43 @@ def _analyse(paths: list[Path]) -> int:
         report = damage.build_mask(photo)
         height, width = photo.shape[:2]
         print(f"{path.name}  {width} x {height} ({width * height / 1e6:.1f} MP)")
-        print(f"  fine damage   {report.fine_coverage:6.2%}  repairable here")
+        print(f"  fine damage   {report.fine_coverage:6.2%}  repaired here")
         print(f"  mould regions {report.region_coverage:6.2%}  needs a learned inpainter")
         print(f"  total         {report.total_coverage:6.2%}")
         print(f"  verdict       {report.verdict}")
+    return 0
+
+
+def _stage(out_dir: Path, mask_dir: Path, into: Path) -> int:
+    """IOPaint's batch mode pairs an image with a mask of the same filename."""
+    images_dir, masks_dir = into / "images", into / "masks"
+    images_dir.mkdir(parents=True, exist_ok=True)
+    masks_dir.mkdir(parents=True, exist_ok=True)
+
+    staged = 0
+    for auto in sorted(out_dir.glob("*_mask.png")):
+        stem = auto.name[: -len("_mask.png")]
+        image = out_dir / f"{stem}.png"
+        if not image.exists():
+            image = out_dir / f"{stem}.jpg"
+        if not image.exists():
+            continue
+
+        edited = mask_dir / f"{stem}_mask.png"
+        chosen = edited if edited.exists() else auto
+
+        (images_dir / f"{stem}.png").write_bytes(image.read_bytes())
+        (masks_dir / f"{stem}.png").write_bytes(chosen.read_bytes())
+        print(f"{stem}  mask={'hand-edited' if chosen is edited else 'auto'}")
+        staged += 1
+
+    if not staged:
+        print(f"nothing to stage in {out_dir} - run 'process' first", file=sys.stderr)
+        return 1
+
+    print(f"\nstaged {staged} pair(s) in {into}")
+    print("next:  iopaint run --model=lama --device=cuda \\")
+    print(f"         --image={images_dir} --mask={masks_dir} --output={into / 'inpainted'}")
     return 0
 
 
@@ -113,8 +160,7 @@ def _compare(path: Path, out: Path, options: Options) -> int:
     cv2.putText(canvas, "BEFORE", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
     cv2.putText(canvas, "AFTER", (before.shape[1] + 30, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 220, 0), 2)
 
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_bytes(cv2.imencode(".jpg", canvas, [cv2.IMWRITE_JPEG_QUALITY, 90])[1].tobytes())
+    io.write(canvas, out, 90)
     print(f"wrote {out}")
     return 0
 
@@ -128,6 +174,10 @@ def main(argv: list[str] | None = None) -> int:
         return _analyse(args.paths)
     if args.command == "compare":
         return _compare(args.path, args.output, Options())
+    if args.command == "stage":
+        return _stage(args.output, args.masks, args.into)
+    if args.command == "review":
+        return review.serve(args.output, args.masks, args.host, args.port, not args.no_browser)
 
     if not args.input.exists():
         print(f"input directory not found: {args.input}", file=sys.stderr)
@@ -143,7 +193,7 @@ def main(argv: list[str] | None = None) -> int:
         sharpen=args.sharpen,
         emit_mask=not args.no_mask,
         emit_overlay=not args.no_overlay,
-        masks_in=args.masks,
+        masks_in=None if args.ignore_masks else args.masks,
         quality=args.quality,
         fmt=args.fmt,
     )

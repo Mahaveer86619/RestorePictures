@@ -1,9 +1,12 @@
 # RestorePictures
 
 Takes flatbed scans of old family photographs, finds each print on the scanner
-bed, straightens and crops it, then applies conservative tonal repair.
+bed, straightens and crops it, repairs fine damage, and marks up the mould for a
+learned inpainter to finish.
 
-Input lands in `raw/` straight from Epson Scan 2. Output goes to `processed/`.
+```
+raw-input/  ->  process  ->  review  ->  process  ->  stage  ->  IOPaint
+```
 
 ## Setup
 
@@ -15,56 +18,58 @@ python -m venv .venv
 ## Use
 
 ```powershell
-# restore everything in raw/
+# restore everything in raw-input/
 .\.venv\Scripts\python.exe -m restorepictures process
 
-# see what a scan actually contains before processing it
-.\.venv\Scripts\python.exe -m restorepictures inspect raw\scan.pdf
+# paint the mask by hand in a browser, saved to masks/
+.\.venv\Scripts\python.exe -m restorepictures review
 
-# write a before/after strip to judge a setting
-.\.venv\Scripts\python.exe -m restorepictures compare raw\scan.pdf
+# re-run; hand-edited masks win
+.\.venv\Scripts\python.exe -m restorepictures process
+
+# lay out image/mask pairs for the inpainter
+.\.venv\Scripts\python.exe -m restorepictures stage
 ```
+
+Other commands: `analyse` for a damage report, `inspect` for what is inside a
+scan file, `compare` for a before/after strip.
 
 Useful flags on `process`:
 
 | Flag | Effect |
 | --- | --- |
 | `--format jpg --quality 92` | JPEG out instead of PNG |
-| `--no-split` | keep the whole bed, skip photo detection |
-| `--no-dust` / `--no-fade` | turn off a repair step |
+| `--ignore-masks` | use auto masks even where edited ones exist |
+| `--no-split` | keep the whole page, skip photo detection |
+| `--no-dust` / `--no-fade` / `--no-repair` | turn a step off |
 | `--contrast` / `--sharpen` | opt in; both are harsh on damaged prints |
 | `--denoise` | slow, only for genuinely grainy scans |
 
-## What it does and does not fix
+## Directories
 
-Geometry and mild tonal problems are handled well: locating prints on the bed,
-deskewing, cropping, dust specks, fading and colour casts. Fine damage —
-specks, scratches, dye spots — is inpainted directly.
-
-Mould is detected but **not** repaired. It is written out as a mask for a
-learned inpainter instead, because classical inpainting smears across areas that
-large. See [docs/ai-handoff.md](docs/ai-handoff.md).
-
-Architecture and scanning guidance live in [docs/](docs/README.md).
-
-## Output
-
-`process` writes three files per photo:
-
-| File | Purpose |
+| Directory | Contents |
 | --- | --- |
-| `<stem>.png` | restored image |
-| `<stem>_mask.png` | mould mask, white means fill — feed to LaMa |
-| `<stem>_overlay.jpg` | review: red region damage, yellow fine damage |
+| `raw-input/` | scans straight from Epson Scan 2 |
+| `processed-output/` | restored images, masks, overlays, staged pairs |
+| `masks/` | hand-edited masks, preferred over auto ones |
 
-Check damage before committing to a run:
+None of the three are tracked â€” the photographs stay out of git.
+
+## What it fixes, and what it does not
+
+Handled here: locating prints on the bed, deskewing, cropping, dust specks,
+scratches, dye spots, fading and colour casts.
+
+Not handled here: mould, water staining and emulsion loss. Those are detected
+and written out as a mask, because classical inpainting smears across areas that
+large. A learned model finishes the job â€” see
+[docs/local-models.md](docs/local-models.md) for what runs on a GTX 1080 Ti and
+why the obvious packages do not.
+
+## Tests
 
 ```powershell
-.\.venv\Scripts\python.exe -m restorepictures analyse raw\*.png
+.\.venv\Scripts\python.exe -m pytest tests -q
 ```
 
-Re-run with a hand-corrected mask:
-
-```powershell
-.\.venv\Scripts\python.exe -m restorepictures process --masks processed
-```
+More in [docs/](docs/README.md).
