@@ -13,3 +13,7 @@ masks/*
 !raw-input/.gitkeep
 !processed-output/.gitkeep
 !masks/.gitkeep
+
+# Machine addresses and anything else local to this install.
+local.json
+

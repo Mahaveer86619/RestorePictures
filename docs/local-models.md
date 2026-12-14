@@ -121,11 +121,11 @@ On `gpu-desktop`, 14 Dec 2026. Everything below was run, not assumed.
 
 | | |
 | --- | --- |
-| Python | `C:\Users\shaurya\AppData\Local\Programs\Python\Python311\python.exe` (3.11.9) |
+| Python | `%LOCALAPPDATA%\Programs\Python\Python311\python.exe` (3.11.9) |
 | Venv | `C:\tools\iopaint-venv` |
 | torch | 2.9.1+cu126, CUDA 12.6 |
 | IOPaint | 1.6.0 |
-| LaMa weights | `C:\Users\shaurya\.cache\torch\hub\checkpoints\big-lama.pt`, 196 MB |
+| LaMa weights | `%USERPROFILE%\.cache\torch\hub\checkpoints\big-lama.pt`, 196 MB |
 
 The Pascal acceptance test passed:
 

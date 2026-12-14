@@ -14,8 +14,26 @@ MODEL_DIR = ROOT / "models"
 REVIEW_HOST = "127.0.0.1"
 REVIEW_PORT = 8765
 
-# IOPaint on gpu-desktop, reachable over the tailnet.
-INPAINT_URL = "http://100.96.118.1:8080"
+# Where IOPaint is listening. Keep machine addresses out of the repo: set
+# RESTOREPICTURES_INPAINT_URL, or drop one into the git-ignored local.json.
+def _local_setting(key: str, fallback: str) -> str:
+    from os import environ
+
+    env = environ.get(f"RESTOREPICTURES_{key.upper()}")
+    if env:
+        return env
+    local = ROOT / "local.json"
+    if local.exists():
+        import json
+
+        try:
+            return str(json.loads(local.read_text(encoding="utf-8")).get(key, fallback))
+        except (ValueError, AttributeError):
+            return fallback
+    return fallback
+
+
+INPAINT_URL = _local_setting("inpaint_url", "http://127.0.0.1:8080")
 # GFPGAN beat RestoreFormer on the first real print: it rebuilt hair and left far
 # less mould crust on the face. Both are available; see docs/faces.md.
 FACE_PLUGIN = "GFPGAN"

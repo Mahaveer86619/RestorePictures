@@ -1,7 +1,6 @@
 # Scanning for restoration
 
-The scanner is an Epson L385 on Wi-Fi at `192.168.29.19`, driven from Epson
-Scan 2. Windows' own Scan app only reaches the printer over USB, so it cannot
+The scanner is an Epson L385 on Wi-Fi, driven from Epson Scan 2. Windows' own Scan app only reaches the printer over USB, so it cannot
 be used here.
 
 ## What the proof-of-concept scan showed
