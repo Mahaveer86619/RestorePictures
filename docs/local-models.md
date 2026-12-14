@@ -3,6 +3,10 @@
 Researched December 2026 against the actual target machine, not from memory.
 Package versions and dates below were read from PyPI and GitHub at that time.
 
+**Installed and verified on `gpu-desktop` on 14 Dec 2026.** See
+[Verified install](#verified-install) at the end for the exact paths, the
+numbers it produced, and the commands that work.
+
 ## The machine decides most of this
 
 `gpu-desktop`, queried directly:
@@ -110,3 +114,81 @@ means writing the inference loop here — reasonable if the dependency on an
 archived project becomes a problem.
 
 Both are fallbacks. Try IOPaint first; it is the shortest path to a result.
+
+## Verified install
+
+On `gpu-desktop`, 14 Dec 2026. Everything below was run, not assumed.
+
+| | |
+| --- | --- |
+| Python | `C:\Users\shaurya\AppData\Local\Programs\Python\Python311\python.exe` (3.11.9) |
+| Venv | `C:\tools\iopaint-venv` |
+| torch | 2.9.1+cu126, CUDA 12.6 |
+| IOPaint | 1.6.0 |
+| LaMa weights | `C:\Users\shaurya\.cache\torch\hub\checkpoints\big-lama.pt`, 196 MB |
+
+The Pascal acceptance test passed:
+
+```
+arch_list ['sm_50','sm_60','sm_61','sm_70','sm_75','sm_80','sm_86','sm_90']
+sm_61 present: True
+device NVIDIA GeForce GTX 1080 Ti, 10.51 of 11.81 GB free
+```
+
+Installing IOPaint downgraded Pillow 13.0.0 to 9.5.0 and numpy 2.4.6 to 1.26.4
+inside its venv, exactly as its pins require. torch still works afterwards —
+rechecked, CUDA matmul still runs. This is why it cannot share this project's
+environment.
+
+### What it actually does
+
+A 512x512 synthetic test with a 200x200 masked square:
+
+```
+changed inside mask   38207 of 40000
+changed outside mask      0 of 222144
+```
+
+Nothing outside the mask moved, which is the property that matters: painting a
+mask cannot damage intact parts of a photograph.
+
+### Timings
+
+A 1148x1692 image (2 MP, the size of the real scans) with 41.4% masked:
+
+| Device | Inference | Wall clock incl. model load |
+| --- | --- | --- |
+| `--device=cuda` | 1 s | 10.5 s |
+| `--device=cpu` | 7 s | 15.5 s |
+
+Model load dominates a single image, so batch several at once and the ~9 s load
+is paid once.
+
+### The command
+
+```powershell
+C:\tools\iopaint-venv\Scripts\iopaint.exe run --model=lama --device=cuda `
+  --image=<staged>\images --mask=<staged>\masks --output=<staged>\inpainted
+```
+
+`restorepictures stage` produces that `images`/`masks` pair and prints this
+command with real paths filled in.
+
+For the web UI instead:
+
+```powershell
+C:\tools\iopaint-venv\Scripts\iopaint.exe start --model=lama --device=cuda --port=8080
+```
+
+### Gotcha when driving this over Tether
+
+Jobs run through `cmd /d /s /c`, so `|`, `>` and `<` inside a command are eaten
+by cmd as pipes and redirects before PowerShell ever sees them. Python one-liners
+containing comparisons fail with confusing errors. Send the script as
+`powershell -NoProfile -EncodedCommand <base64 UTF-16LE>` instead.
+
+Also: a job's child processes are killed when the job exits, so launching a GUI
+installer with `Start-Process` and returning kills it immediately. Use `-Wait`,
+and prefer silent flags — the Python installer needs
+`/quiet InstallAllUsers=0 PrependPath=1`, since winget's `--disable-interactivity`
+does not suppress the installer's own window.
