@@ -85,7 +85,7 @@ def restore_one(
         if box is not None:
             image = box.apply(image)
             result.cropped = box.as_dict()
-            result.steps.append(f"cropped to {image.shape[1]} x {image.shape[0]} as set in review")
+            result.steps.append(f"corners applied, straightened to {image.shape[1]} x {image.shape[0]}")
 
     report = damage.build_mask(image)
     result.fine_coverage = report.fine_coverage

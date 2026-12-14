@@ -121,6 +121,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         for prefix, kind in (("/api/source/", "source"), ("/api/final/", "final"),
+                             ("/api/straight/", "straight"),
                              ("/api/mask/", "mask"), ("/api/protect/", "protect")):
             if route.startswith(prefix):
                 self._serve_image(route[len(prefix):], kind)
@@ -128,17 +129,31 @@ class Handler(BaseHTTPRequestHandler):
 
         self._fail(404, "no such page")
 
+    def _measure_missing(self) -> None:
+        """Fill in sizes for scans that predate them, or were dropped in by hand."""
+        for item in self.store.snapshot():
+            if item.width and item.height:
+                continue
+            path = self.store.path_of(item.name)
+            probe = None if path is None else next(io.load(path), None)
+            if probe is not None:
+                item.width, item.height = probe.image.shape[1], probe.image.shape[0]
+                self.store.save()
+
     def _state(self) -> dict:
+        self._measure_missing()
         snapshot = self.queue.snapshot()
         by_name = {j["name"]: j for j in snapshot["jobs"]}
 
         items = []
-        for item in self.store.items.values():
+        for item in self.store.snapshot():
             box = cropping.load(self.store.mask_dir, item.name)
             final = self.final_dir / f"{item.name}.{self.options.fmt}"
             items.append({
                 **item.as_dict(),
                 "crop": box.as_dict() if box else None,
+
+                "cropSize": list(box.size()) if box else None,
                 "hasMask": (self.store.mask_dir / f"{item.name}_mask.png").exists(),
                 "hasProtect": (self.store.mask_dir / f"{item.name}_protect.png").exists(),
                 "hasFinal": final.exists(),
@@ -157,6 +172,18 @@ class Handler(BaseHTTPRequestHandler):
                 self._fail(404, "scan not found")
                 return
             self._send(io.encode(self._preview(image), ".jpg", 88), "image/jpeg")
+            return
+
+        if kind == "straight":
+            # The frame the user paints on: corners applied, rotation taken out.
+            image = self._source_image(name)
+            if image is None:
+                self._fail(404, "scan not found")
+                return
+            quad = cropping.load(self.store.mask_dir, name)
+            if quad is not None:
+                image = quad.apply(image)
+            self._send(io.encode(self._preview(image), ".jpg", 90), "image/jpeg")
             return
 
         if kind == "final":
@@ -232,11 +259,16 @@ class Handler(BaseHTTPRequestHandler):
             self._fail(400, f"{filename} is not an image this can read")
             return
 
-        item = self.store.add(target.name, time.time())
+        # Record the full-resolution size now: corner coordinates live in this
+        # space, while the editor only ever sees a downscaled preview.
+        probe = next(io.load(target), None)
+        size = (0, 0) if probe is None else (probe.image.shape[1], probe.image.shape[0])
+
+        item = self.store.add(target.name, time.time(), size=size)
         self._json({"item": item.as_dict()})
 
     def _save_layer(self, name: str, suffix: str) -> None:
-        if name not in self.store.items:
+        if self.store.get(name) is None:
             self._fail(404, "unknown item")
             return
         body = self._body()
@@ -248,7 +280,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"saved": True})
 
     def _save_crop(self, name: str) -> None:
-        if name not in self.store.items:
+        if self.store.get(name) is None:
             self._fail(404, "unknown item")
             return
         body = self._body()
@@ -263,23 +295,33 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"crop": None})
             return
 
+        points = payload.get("points")
+        if not isinstance(points, list) or len(points) != 4:
+            self._fail(400, "crop needs four corner points")
+            return
         try:
-            box = cropping.Box(int(payload["x"]), int(payload["y"]),
-                               int(payload["width"]), int(payload["height"]))
-        except (KeyError, TypeError, ValueError):
-            self._fail(400, "crop needs x, y, width and height")
+            quad = cropping.Quad(tuple((float(p[0]), float(p[1])) for p in points),  # type: ignore[arg-type]
+                                 int(payload.get("rotate", 0)) % 360)
+        except (TypeError, ValueError, IndexError):
+            self._fail(400, "corner points must be pairs of numbers")
             return
 
         image = self._source_image(name)
         if image is None:
             self._fail(404, "scan not found")
             return
-        box = box.clamp(image.shape[:2])
-        cropping.save(self.store.mask_dir, name, box)
-        # A new crop invalidates masks painted against the old frame.
+
+        quad = quad.clamp(image.shape[:2])
+        width, height = quad.size()
+        if width < 32 or height < 32:
+            self._fail(400, "that selection is too small")
+            return
+
+        cropping.save(self.store.mask_dir, name, quad)
+        # A new selection invalidates marks painted against the old frame.
         for suffix in ("_mask.png", "_protect.png"):
             (self.store.mask_dir / f"{name}{suffix}").unlink(missing_ok=True)
-        self._json({"crop": box.as_dict()})
+        self._json({"crop": quad.as_dict(), "width": width, "height": height})
 
     def _submit(self, name: str) -> None:
         path = self.store.path_of(name)
@@ -291,7 +333,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _submit_all(self) -> None:
         queued = 0
-        for item in list(self.store.items.values()):
+        for item in self.store.snapshot():
             final = self.final_dir / f"{item.name}.{self.options.fmt}"
             if final.exists():
                 continue

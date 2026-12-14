@@ -7,7 +7,6 @@ let tool = 'damage';
 let brush = 70;
 let painting = false;
 let history = [];
-let cropDrag = null;
 let pollTimer = null;
 
 /* ---------- helpers ---------- */
@@ -253,31 +252,126 @@ const edImg = el('edImg');
 const canvas = el('edCanvas');
 const ctx = canvas.getContext('2d', { willReadFrequently: true });
 
-function setTool(next) {
+const LABELS = ['1', '2', '3', '4'];
+
+async function setTool(next) {
+  const leavingCrop = tool === 'crop' && next !== 'crop';
   tool = next;
   for (const [id, name] of [['tCrop', 'crop'], ['tDamage', 'damage'], ['tKeep', 'keep'], ['tErase', 'erase']]) {
     el(id).classList.toggle('on', name === next);
     el(id).classList.toggle('keep', name === 'keep');
   }
   stage.className = 'stage ' + (next === 'crop' ? 'crop' : 'paint');
-  canvas.style.pointerEvents = 'none';
-  // The dimmed surround stays up in every tool so the kept area is always clear.
-  drawCropBox();
+  el('footCrop').hidden = next !== 'crop';
+  el('footPaint').hidden = next === 'crop';
+  canvas.style.display = next === 'crop' ? 'none' : 'block';
+
+  if (next === 'crop') {
+    // Corners are placed on the original scan, where the photo actually sits.
+    await showImage(`/api/source/${editing.name}`);
+    drawQuad();
+  } else if (leavingCrop) {
+    await commitQuad();
+  }
 }
 
-function drawCropBox() {
-  const c = editing?.crop;
-  const box = el('cropbox');
-  box.classList.remove('drawing');
-  if (!c) { box.style.display = 'none'; return; }
+function showImage(url) {
+  return new Promise((resolve) => {
+    edImg.onload = resolve;
+    edImg.onerror = resolve;
+    edImg.src = url + (url.includes('?') ? '&' : '?') + 't=' + Date.now();
+  });
+}
+
+/* ---- four-corner selection ---- */
+
+function defaultQuad() {
+  const w = editing.sourceWidth, h = editing.sourceHeight;
+  const mx = w * 0.06, my = h * 0.06;
+  return [[mx, my], [w - mx, my], [w - mx, h - my], [mx, h - my]];
+}
+
+function orderedQuad(points) {
+  const sum = points.map(([x, y]) => x + y);
+  const diff = points.map(([x, y]) => y - x);
+  const at = (arr, pick) => points[arr.indexOf(pick(...arr))];
+  return [
+    at(sum, Math.min), at(diff, Math.min), at(sum, Math.max), at(diff, Math.max),
+  ];
+}
+
+function quadSize(points) {
+  const [tl, tr, br, bl] = orderedQuad(points);
+  const d = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+  return [
+    Math.round(Math.max(d(br, bl), d(tr, tl))),
+    Math.round(Math.max(d(tr, br), d(tl, bl))),
+  ];
+}
+
+function drawQuad() {
+  if (!editing?.quad) return;
   const r = edImg.getBoundingClientRect();
   const sx = r.width / editing.sourceWidth;
   const sy = r.height / editing.sourceHeight;
-  box.style.display = 'block';
-  box.style.left = `${c.x * sx}px`;
-  box.style.top = `${c.y * sy}px`;
-  box.style.width = `${c.width * sx}px`;
-  box.style.height = `${c.height * sy}px`;
+
+  const svg = el('quad');
+  svg.setAttribute('viewBox', `0 0 ${r.width} ${r.height}`);
+  el('quadFill').setAttribute('points', editing.quad.map(([x, y]) => `${x * sx},${y * sy}`).join(' '));
+
+  const host = el('handles');
+  host.innerHTML = '';
+  editing.quad.forEach(([x, y], i) => {
+    const h = document.createElement('div');
+    h.className = 'handle';
+    h.textContent = LABELS[i];
+    h.style.left = `${x * sx}px`;
+    h.style.top = `${y * sy}px`;
+    h.onpointerdown = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      h.setPointerCapture(e.pointerId);
+      h.classList.add('dragging');
+      const move = (ev) => {
+        const box = edImg.getBoundingClientRect();
+        editing.quad[i] = [
+          Math.max(0, Math.min(editing.sourceWidth, (ev.clientX - box.left) / box.width * editing.sourceWidth)),
+          Math.max(0, Math.min(editing.sourceHeight, (ev.clientY - box.top) / box.height * editing.sourceHeight)),
+        ];
+        drawQuad();
+      };
+      const up = () => {
+        h.classList.remove('dragging');
+        removeEventListener('pointermove', move);
+        removeEventListener('pointerup', up);
+      };
+      addEventListener('pointermove', move);
+      addEventListener('pointerup', up);
+    };
+    host.append(h);
+  });
+
+  const [w, h] = quadSize(editing.quad);
+  el('quadSize').textContent = `Result: ${w} × ${h}`;
+}
+
+async function commitQuad() {
+  if (!editing?.quad) return;
+  try {
+    const saved = await api(`/api/crop/${editing.name}`, {
+      method: 'POST', body: JSON.stringify({ points: editing.quad, rotate: editing.rotate || 0 }),
+    });
+    editing.crop = saved.crop;
+    el('clearCrop').hidden = false;
+    canvas.width = saved.width;
+    canvas.height = saved.height;
+    await showImage(`/api/straight/${editing.name}`);
+    Object.assign(canvas.style, { left: '0', top: '0', width: '100%', height: '100%' });
+    await loadLayers(editing.name, true);
+    toast(`Straightened to ${saved.width} × ${saved.height}. Marks reset to match.`, 'ok');
+  } catch (e) {
+    toast(`Could not set corners: ${e.message}`, 'bad');
+  }
 }
 
 function pushHistory() {
@@ -321,40 +415,45 @@ async function loadLayers(name, auto) {
 async function openEditor(name) {
   const item = state.items.find((i) => i.name === name);
   if (!item) return;
-  editing = { name, crop: item.crop, sourceWidth: 0, sourceHeight: 0 };
+  editing = { name, crop: item.crop, quad: null, sourceWidth: 0, sourceHeight: 0 };
   history = [];
 
   el('editor').hidden = false;
   el('edTitle').textContent = name;
   el('clearCrop').hidden = !item.crop;
 
-  await new Promise((r) => { edImg.onload = r; edImg.src = `/api/source/${name}?t=${Date.now()}`; });
-  editing.sourceWidth = edImg.naturalWidth;
-  editing.sourceHeight = edImg.naturalHeight;
+  // Corner coordinates live in the full-resolution scan's space, but the editor
+  // only ever shows a downscaled preview, so take the size from the server.
+  editing.sourceWidth = item.width || 0;
+  editing.sourceHeight = item.height || 0;
+  editing.rotate = item.crop?.rotate || 0;
 
-  // Masks live in cropped coordinates; the preview shows the full scan.
-  const c = item.crop;
-  canvas.width = c ? c.width : edImg.naturalWidth;
-  canvas.height = c ? c.height : edImg.naturalHeight;
-  positionCanvas();
-  await loadLayers(name, false);
-  el('alpha').oninput();
-  setTool(item.crop ? 'damage' : 'crop');
-}
-
-function positionCanvas() {
-  const c = editing.crop;
-  if (!c) {
-    Object.assign(canvas.style, { left: '0', top: '0', width: '100%', height: '100%' });
-    return;
+  await showImage(`/api/source/${name}`);
+  if (!editing.sourceWidth || !editing.sourceHeight) {
+    editing.sourceWidth = edImg.naturalWidth;
+    editing.sourceHeight = edImg.naturalHeight;
   }
-  const r = edImg.getBoundingClientRect();
-  const sx = r.width / editing.sourceWidth;
-  const sy = r.height / editing.sourceHeight;
-  Object.assign(canvas.style, {
-    left: `${c.x * sx}px`, top: `${c.y * sy}px`,
-    width: `${c.width * sx}px`, height: `${c.height * sy}px`,
-  });
+  editing.quad = item.crop?.points
+    ? item.crop.points.map(([x, y]) => [x, y])
+    : defaultQuad();
+
+  if (item.crop) {
+    // Already has corners: paint on the straightened frame.
+    const [w, h] = item.cropSize || quadSize(editing.quad);
+    canvas.width = w;
+    canvas.height = h;
+    await showImage(`/api/straight/${name}`);
+    Object.assign(canvas.style, { left: '0', top: '0', width: '100%', height: '100%' });
+    await loadLayers(name, false);
+    el('alpha').oninput();
+    await setTool('damage');
+  } else {
+    canvas.width = edImg.naturalWidth;
+    canvas.height = edImg.naturalHeight;
+    Object.assign(canvas.style, { left: '0', top: '0', width: '100%', height: '100%' });
+    el('alpha').oninput();
+    await setTool('crop');
+  }
 }
 
 function pointIn(ev, element) {
@@ -373,64 +472,30 @@ function dab(p) {
 }
 
 stage.addEventListener('pointerdown', (e) => {
-  if (!editing) return;
+  if (!editing || tool === 'crop') return;
   stage.setPointerCapture(e.pointerId);
-  if (tool === 'crop') {
-    const p = pointIn(e, edImg);
-    cropDrag = { x0: p.x, y0: p.y, x1: p.x, y1: p.y };
-    return;
-  }
   pushHistory();
   painting = true;
   dab(pointIn(e, canvas));
 });
 
 stage.addEventListener('pointermove', (e) => {
-  if (cropDrag) {
-    const p = pointIn(e, edImg);
-    cropDrag.x1 = p.x; cropDrag.y1 = p.y;
-    const r = edImg.getBoundingClientRect();
-    const box = el('cropbox');
-    box.classList.add('drawing');
-    box.style.display = 'block';
-    box.style.left = `${Math.min(cropDrag.x0, cropDrag.x1) * r.width}px`;
-    box.style.top = `${Math.min(cropDrag.y0, cropDrag.y1) * r.height}px`;
-    box.style.width = `${Math.abs(cropDrag.x1 - cropDrag.x0) * r.width}px`;
-    box.style.height = `${Math.abs(cropDrag.y1 - cropDrag.y0) * r.height}px`;
-    return;
-  }
   if (painting) dab(pointIn(e, canvas));
 });
 
-stage.addEventListener('pointerup', async (e) => {
-  stage.releasePointerCapture(e.pointerId);
+stage.addEventListener('pointerup', (e) => {
+  if (stage.hasPointerCapture(e.pointerId)) stage.releasePointerCapture(e.pointerId);
   painting = false;
-  if (!cropDrag) return;
-
-  const d = cropDrag; cropDrag = null;
-  const w = Math.abs(d.x1 - d.x0) * editing.sourceWidth;
-  const h = Math.abs(d.y1 - d.y0) * editing.sourceHeight;
-  if (w < 24 || h < 24) { drawCropBox(); return; }
-
-  const box = {
-    x: Math.round(Math.min(d.x0, d.x1) * editing.sourceWidth),
-    y: Math.round(Math.min(d.y0, d.y1) * editing.sourceHeight),
-    width: Math.round(w), height: Math.round(h),
-  };
-  const saved = await api(`/api/crop/${editing.name}`, {
-    method: 'POST', body: JSON.stringify(box),
-  });
-  editing.crop = saved.crop;
-  el('clearCrop').hidden = false;
-  canvas.width = saved.crop.width;
-  canvas.height = saved.crop.height;
-  positionCanvas();
-  await loadLayers(editing.name, true);
-  toast('Crop set. Marks were reset to match the new frame.', 'ok');
-  setTool('damage');
 });
 
 el('tCrop').onclick = () => setTool('crop');
+el('quadFull').onclick = () => {
+  editing.quad = [[0, 0], [editing.sourceWidth, 0], [editing.sourceWidth, editing.sourceHeight], [0, editing.sourceHeight]];
+  drawQuad();
+};
+const turn = (by) => { editing.rotate = (((editing.rotate || 0) + by) % 360 + 360) % 360; drawQuad(); };
+el('turnLeft').onclick = () => turn(-90);
+el('turnRight').onclick = () => turn(90);
 el('tDamage').onclick = () => setTool('damage');
 el('tKeep').onclick = () => setTool('keep');
 el('tErase').onclick = () => setTool('erase');
@@ -440,11 +505,11 @@ el('undo').onclick = () => { const s = history.pop(); if (s) ctx.putImageData(s,
 el('resetAuto').onclick = async () => { pushHistory(); await loadLayers(editing.name, true); toast('Back to the automatic marks'); };
 el('clearCrop').onclick = async () => {
   await api(`/api/crop/${editing.name}`, { method: 'POST', body: JSON.stringify({ clear: true }) });
-  toast('Crop cleared');
   const name = editing.name;
   closeEditor();
   await refresh();
-  openEditor(name);
+  await openEditor(name);
+  toast('Corners cleared - the whole scan is selected again');
 };
 
 function splitLayer(src, which) {
@@ -475,6 +540,7 @@ el('edClose').onclick = () => { closeEditor(); refresh(); };
 
 el('edSave').onclick = async () => {
   if (!editing) return;
+  if (tool === 'crop') await setTool('damage');
   const name = editing.name;
   try {
     const src = ctx.getImageData(0, 0, canvas.width, canvas.height);
@@ -503,7 +569,7 @@ addEventListener('keydown', (e) => {
   if (e.key === ']') { el('brush').value = Math.min(320, brush + 12); el('brush').oninput({ target: el('brush') }); }
 });
 
-addEventListener('resize', () => { if (editing) { positionCanvas(); drawCropBox(); } });
+addEventListener('resize', () => { if (tool === 'crop') drawQuad(); });
 
 refresh();
 checkGpu();

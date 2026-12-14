@@ -58,7 +58,7 @@
     <span class="title" id="edTitle"></span>
     <div class="sep"></div>
     <div class="tool-group">
-      <button id="tCrop">Crop</button>
+      <button id="tCrop">Set corners</button>
       <button id="tDamage" class="on">Mark damage</button>
       <button id="tKeep">Mark keep</button>
       <button id="tErase">Erase</button>
@@ -80,16 +80,29 @@
     <div class="stage paint" id="stage">
       <img id="edImg" alt="">
       <canvas id="edCanvas"></canvas>
-      <div id="cropbox"></div>
+      <svg id="quad" viewBox="0 0 100 100" preserveAspectRatio="none">
+        <polygon id="quadFill"></polygon>
+      </svg>
+      <div id="handles"></div>
     </div>
   </div>
 
-  <footer>
+  <footer id="footPaint">
     <span><span class="swatch" style="background:#ff4040"></span><b>Damage</b> is replaced by the AI</span>
     <span><span class="swatch" style="background:#46c87c"></span><b>Keep</b> is never touched &mdash; faces, people, anything intact</span>
     <span style="margin-left:auto">
-      <kbd>C</kbd> crop &middot; <kbd>B</kbd> damage &middot; <kbd>K</kbd> keep &middot; <kbd>E</kbd> erase &middot;
+      <kbd>C</kbd> corners &middot; <kbd>B</kbd> damage &middot; <kbd>K</kbd> keep &middot; <kbd>E</kbd> erase &middot;
       <kbd>[</kbd><kbd>]</kbd> size &middot; <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo &middot; <kbd>Esc</kbd> close
+    </span>
+  </footer>
+  <footer id="footCrop" hidden>
+    <span><b>Drag the four circles onto the corners of the photograph.</b></span>
+    <span>Tilt is fine &mdash; it is straightened for you, so the result is a true rectangle.</span>
+    <span id="quadSize" style="color:var(--accent)"></span>
+    <span style="margin-left:auto; display:flex; gap:8px">
+      <button class="small" id="turnLeft">&#8634; Turn left</button>
+      <button class="small" id="turnRight">Turn right &#8635;</button>
+      <button class="small" id="quadFull">Whole scan</button>
     </span>
   </footer>
 </div>
