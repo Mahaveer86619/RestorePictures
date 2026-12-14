@@ -38,10 +38,33 @@ Useful flags on `process`:
 ## What it does and does not fix
 
 Geometry and mild tonal problems are handled well: locating prints on the bed,
-deskewing, cropping, dust specks, fading and colour casts.
+deskewing, cropping, dust specks, fading and colour casts. Fine damage —
+specks, scratches, dye spots — is inpainted directly.
 
-It does **not** repair heavy physical damage. Mould, fungus, water staining and
-emulsion loss need masked inpainting, which is not built yet â€” see
-[docs/roadmap.md](docs/roadmap.md).
+Mould is detected but **not** repaired. It is written out as a mask for a
+learned inpainter instead, because classical inpainting smears across areas that
+large. See [docs/ai-handoff.md](docs/ai-handoff.md).
 
 Architecture and scanning guidance live in [docs/](docs/README.md).
+
+## Output
+
+`process` writes three files per photo:
+
+| File | Purpose |
+| --- | --- |
+| `<stem>.png` | restored image |
+| `<stem>_mask.png` | mould mask, white means fill — feed to LaMa |
+| `<stem>_overlay.jpg` | review: red region damage, yellow fine damage |
+
+Check damage before committing to a run:
+
+```powershell
+.\.venv\Scripts\python.exe -m restorepictures analyse raw\*.png
+```
+
+Re-run with a hand-corrected mask:
+
+```powershell
+.\.venv\Scripts\python.exe -m restorepictures process --masks processed
+```

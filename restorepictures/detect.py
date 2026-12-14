@@ -5,14 +5,39 @@ import numpy as np
 
 MIN_AREA_RATIO = 0.01
 INSET_RATIO = 0.004
+FRAME_RATIO = 0.02
+BED_FRAME_FRACTION = 0.6
+
+
+def looks_like_bed_scan(image: np.ndarray) -> bool:
+    """True when the frame is mostly empty scanner bed, so there is something to crop out.
+
+    A scan already cropped to the print has a stained paper border instead, and running
+    detection on it would discard whatever bright content runs to the edge.
+    """
+    lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
+    lightness, a, b = cv2.split(lab)
+    chroma = np.hypot(a.astype(np.float32) - 128.0, b.astype(np.float32) - 128.0)
+
+    height, width = lightness.shape
+    thickness = max(2, int(min(height, width) * FRAME_RATIO))
+    frame = np.zeros((height, width), bool)
+    frame[:thickness, :] = frame[-thickness:, :] = True
+    frame[:, :thickness] = frame[:, -thickness:] = True
+
+    bed = (lightness > 225) & (chroma < 12)
+    return bool(bed[frame].mean() > BED_FRAME_FRACTION)
 
 
 def _background_mask(image: np.ndarray) -> np.ndarray:
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+    lab = cv2.cvtColor(cv2.GaussianBlur(image, (5, 5), 0), cv2.COLOR_BGR2LAB)
+    lightness, a, b = cv2.split(lab)
+    chroma = np.hypot(a.astype(np.float32) - 128.0, b.astype(np.float32) - 128.0)
 
-    # With the lid shut the empty bed scans as near-white, so anything darker is content.
-    _, mask = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    # Otsu splits on whatever is darkest, which eats sunlit content running to the print
+    # edge. The empty bed is specifically near-white and neutral, so test for that instead.
+    bed = (lightness > 240) & (chroma < 8)
+    mask = (~bed).astype(np.uint8) * 255
 
     span = max(image.shape[:2])
     kernel_size = max(3, (span // 100) | 1)
@@ -55,6 +80,9 @@ def _inset(image: np.ndarray) -> np.ndarray:
 
 def find_photos(image: np.ndarray, min_area_ratio: float = MIN_AREA_RATIO) -> list[np.ndarray]:
     """Locate each photo on a flatbed scan and return it deskewed and cropped."""
+    if not looks_like_bed_scan(image):
+        return []
+
     mask = _background_mask(image)
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
