@@ -75,9 +75,39 @@ function badgeFor(item) {
   return ['ready', 'ready'];
 }
 
+function renderScans() {
+  const scans = state.scans || [];
+  el('library').hidden = scans.length === 0;
+  el('photosSec').hidden = state.items.length === 0;
+
+  const host = el('scans');
+  host.innerHTML = '';
+  for (const scan of scans) {
+    const card = document.createElement('div');
+    card.className = 'scan';
+    const n = scan.photos.length;
+    card.innerHTML = `
+      <div class="shot"><img loading="lazy" src="/api/scan/${encodeURIComponent(scan.file)}" alt=""></div>
+      <div class="meta">
+        <span class="file">${scan.file}</span>
+        <span class="count">${n ? `<b>${n}</b> photo${n === 1 ? '' : 's'} cut from this` : 'no photos yet'}</span>
+      </div>`;
+
+    const meta = card.querySelector('.meta');
+    meta.append(button('Add a photo', 'small', async () => {
+      const made = await api(`/api/add-photo/${encodeURIComponent(scan.file)}`, { method: 'POST' });
+      toast(`${made.item.name} added — set its corners`, 'ok');
+      await refresh();
+      openEditor(made.item.name);
+    }));
+    host.append(card);
+  }
+}
+
 function render() {
   const grid = el('grid');
   const items = state.items;
+  renderScans();
 
   el('empty').hidden = items.length > 0;
   drop.classList.toggle('slim', items.length > 0);
@@ -131,13 +161,6 @@ function render() {
       }));
     }
 
-    actions.append(button('Second photo', 'small', async () => {
-      const made = await api(`/api/duplicate/${item.name}`, { method: 'POST' });
-      toast(`${made.item.name} added — crop it to the other photo on the sheet`, 'ok');
-      await refresh();
-      openEditor(made.item.name);
-    }));
-
     if (item.hasFinal) {
       actions.append(button('Download', 'small', () => {
         const a = document.createElement('a');
@@ -189,7 +212,6 @@ function renderQueue() {
     : active ? 'starting…' : 'Queue idle. Add more scans any time.';
 
   const ready = state.items.filter((i) => !i.hasFinal && !(i.job && ['queued', 'running'].includes(i.job.state)));
-  el('actions').hidden = state.items.length === 0;
   el('restoreAll').disabled = ready.length === 0;
   el('readyNote').textContent = ready.length
     ? `${ready.length} scan${ready.length === 1 ? '' : 's'} not yet restored`

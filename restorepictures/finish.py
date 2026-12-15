@@ -57,6 +57,24 @@ def build_protect(image: np.ndarray, stem: str, options: Options) -> tuple[np.nd
     return mask, faces
 
 
+def _blend_faces(base: np.ndarray, restored: np.ndarray, detect_on: np.ndarray) -> np.ndarray:
+    """Keep the face model's work on faces and nothing else.
+
+    IOPaint's face plugins upsample the background as well, which rewrites the
+    whole frame and leaves tile seams across sky and walls. Only the feathered
+    face regions are taken.
+    """
+    if restored.shape[:2] != base.shape[:2]:
+        restored = cv2.resize(restored, (base.shape[1], base.shape[0]), interpolation=cv2.INTER_AREA)
+
+    weight = subject.face_blend_mask(detect_on)
+    if not weight.any():
+        return base
+
+    alpha = weight[:, :, None]
+    return np.clip(base * (1.0 - alpha) + restored * alpha, 0, 255).astype(np.uint8)
+
+
 def restore_one(
     path: Path, options: Options, out_dir: Path, final_dir: Path, name: str | None = None
 ) -> Restored:
@@ -127,8 +145,9 @@ def restore_one(
 
             if options.face_plugin and faces:
                 try:
-                    working = remote.run_plugin(options.inpaint_url, options.face_plugin, working)
-                    result.steps.append(f"faces restored with {options.face_plugin}")
+                    restored = remote.run_plugin(options.inpaint_url, options.face_plugin, working)
+                    working = _blend_faces(working, restored, image)
+                    result.steps.append(f"{faces} face(s) restored with {options.face_plugin}")
                 except remote.InpaintError as exc:
                     result.warnings.append(f"face restore skipped: {exc}")
             elif options.face_plugin and not faces:

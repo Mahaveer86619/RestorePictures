@@ -41,10 +41,21 @@
     <div class="queue-now" id="qNow"></div>
   </section>
 
-  <div id="actions" style="display:flex; gap:10px; align-items:center; margin-top:16px" hidden>
-    <button class="primary" id="restoreAll">Restore everything ready</button>
-    <span class="card-sub" id="readyNote"></span>
-  </div>
+  <section id="library" hidden>
+    <div class="sec-head">
+      <h2>Your scans</h2>
+      <span class="card-sub">Each scan can hold more than one photograph &mdash; add one per picture, then crop.</span>
+    </div>
+    <div class="scans" id="scans"></div>
+  </section>
+
+  <section id="photosSec" hidden>
+    <div class="sec-head">
+      <h2>Photographs to restore</h2>
+      <span class="card-sub" id="readyNote"></span>
+      <span style="margin-left:auto"><button class="primary" id="restoreAll">Restore all</button></span>
+    </div>
+  </section>
 
   <div class="grid" id="grid"></div>
   <div class="empty" id="empty" hidden>

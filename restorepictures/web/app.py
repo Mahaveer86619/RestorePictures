@@ -120,6 +120,10 @@ class Handler(BaseHTTPRequestHandler):
                         "face_plugin": self.options.face_plugin})
             return
 
+        if route.startswith("/api/scan/"):
+            self._serve_scan(route[len("/api/scan/"):].split("?")[0])
+            return
+
         for prefix, kind in (("/api/source/", "source"), ("/api/final/", "final"),
                              ("/api/straight/", "straight"),
                              ("/api/mask/", "mask"), ("/api/protect/", "protect")):
@@ -139,6 +143,20 @@ class Handler(BaseHTTPRequestHandler):
             if probe is not None:
                 item.width, item.height = probe.image.shape[1], probe.image.shape[0]
                 self.store.save()
+
+    def _scans(self) -> list[dict]:
+        """The upload library: each scanned file, and the photos cut from it."""
+        out = []
+        for path in self.store.scan_files():
+            photos = self.store.photos_of(path.name)
+            out.append({
+                "file": path.name,
+                "size": path.stat().st_size,
+                "added": path.stat().st_mtime,
+                "photos": sorted(p.name for p in photos),
+            })
+        out.sort(key=lambda s: s["added"])
+        return out
 
     def _state(self) -> dict:
         self._measure_missing()
@@ -160,7 +178,19 @@ class Handler(BaseHTTPRequestHandler):
                 "job": by_name.get(item.name),
             })
         items.sort(key=lambda i: (i["created"], i["name"]))
-        return {"items": items, "queue": snapshot}
+        return {"items": items, "scans": self._scans(), "queue": snapshot}
+
+    def _serve_scan(self, filename: str) -> None:
+        safe = safe_name(Path(filename).stem) + Path(filename).suffix.lower()
+        path = self.store.raw_dir / safe
+        if not path.exists() or path.parent != self.store.raw_dir:
+            self._fail(404, "scan not found")
+            return
+        source = next(io.load(path), None)
+        if source is None:
+            self._fail(404, "cannot read that scan")
+            return
+        self._send(io.encode(self._preview(source.image), ".jpg", 82), "image/jpeg")
 
     def _serve_image(self, name: str, kind: str) -> None:
         name = safe_name(name.split("?")[0])
@@ -229,6 +259,9 @@ class Handler(BaseHTTPRequestHandler):
                 handler(safe_name(route[len(prefix):]))
                 return
 
+        if route.startswith("/api/add-photo/"):
+            self._add_photo(route[len("/api/add-photo/"):].split("?")[0])
+            return
         if route == "/api/submit-all":
             self._submit_all()
             return
@@ -343,6 +376,23 @@ class Handler(BaseHTTPRequestHandler):
             _, created = self.queue.submit(item.name, path)
             queued += int(created)
         self._json({"queued": queued})
+
+    def _add_photo(self, filename: str) -> None:
+        """Cut another photograph out of a scan already in the library."""
+        safe = safe_name(Path(filename).stem) + Path(filename).suffix.lower()
+        path = self.store.raw_dir / safe
+        if not path.exists():
+            self._fail(404, "that scan is not in the library")
+            return
+
+        probe = next(io.load(path), None)
+        if probe is None:
+            self._fail(400, "cannot read that scan")
+            return
+
+        size = (probe.image.shape[1], probe.image.shape[0])
+        item = self.store.add(safe, path.stat().st_mtime, size=size)
+        self._json({"item": item.as_dict()})
 
     def _cancel(self, name: str) -> None:
         self._json({"cancelled": self.queue.cancel(name)})

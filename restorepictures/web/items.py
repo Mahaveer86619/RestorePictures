@@ -86,13 +86,23 @@ class Store:
                 pass
         self._adopt_orphans()
 
+    def scan_files(self) -> list[Path]:
+        """Every uploaded scan on disk, whatever has been cropped out of it."""
+        suffixes = PDF_SUFFIXES | IMAGE_SUFFIXES
+        if not self.raw_dir.exists():
+            return []
+        return sorted(
+            p for p in self.raw_dir.iterdir() if p.is_file() and p.suffix.lower() in suffixes
+        )
+
+    def photos_of(self, source_name: str) -> list[Item]:
+        with self._lock:
+            return [i for i in self.items.values() if i.source == source_name]
+
     def _adopt_orphans(self) -> None:
         """Files dropped into raw-input by hand should still appear in the UI."""
         known = {i.source for i in self.items.values()}
-        suffixes = PDF_SUFFIXES | IMAGE_SUFFIXES
-        for path in sorted(self.raw_dir.iterdir()):
-            if not path.is_file() or path.suffix.lower() not in suffixes:
-                continue
+        for path in self.scan_files():
             if path.name in known:
                 continue
             name = self.unique_name(safe_name(path.stem))

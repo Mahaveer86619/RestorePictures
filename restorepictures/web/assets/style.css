@@ -119,8 +119,27 @@ main { padding: 20px; max-width: 1500px; margin: 0 auto; }
 
 /* ---- grid ---- */
 
+.sec-head {
+  display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap;
+  margin: 26px 0 10px;
+}
+.sec-head h2 { font-size: 15px; margin: 0; font-weight: 650; }
+
+/* The upload library: small, since it is a source list rather than the work. */
+.scans { display: grid; gap: 10px; grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); }
+.scan {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow: hidden;
+  display: flex; flex-direction: column;
+}
+.scan .shot { aspect-ratio: 4/3; background: #0a0c10; }
+.scan .shot img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.scan .meta { padding: 7px 9px 9px; display: flex; flex-direction: column; gap: 6px; }
+.scan .file { font-size: 11.5px; color: var(--dim); word-break: break-all; }
+.scan .count { font-size: 12px; }
+.scan .count b { color: var(--ink); }
+
 .grid {
-  display: grid; gap: 14px; margin-top: 16px;
+  display: grid; gap: 14px; margin-top: 4px;
   grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
 }
 
