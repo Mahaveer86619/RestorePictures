@@ -12,7 +12,7 @@ import cv2
 import numpy as np
 
 from .. import crop as cropping
-from .. import handoff, io, providers, remote
+from .. import handoff, io, providers, remote, watermark
 from ..analysis import damage, subject
 from ..config import GEMINI_API_KEY, GEMINI_IMAGE_SIZE, GEMINI_MODEL, Options
 from .items import Store, safe_name
@@ -371,6 +371,9 @@ class Handler(BaseHTTPRequestHandler):
         if route.startswith("/api/finished/"):
             self._accept_finished(safe_name(route[len("/api/finished/"):]))
             return
+        if route.startswith("/api/unmark/"):
+            self._unmark(safe_name(route[len("/api/unmark/"):]))
+            return
         if route.startswith("/api/add-photo/"):
             self._add_photo(route[len("/api/add-photo/"):].split("?")[0])
             return
@@ -565,6 +568,24 @@ class Handler(BaseHTTPRequestHandler):
             return
         io.write(image, self.finished_dir / f"{name}.png")
         self._json({"finished": True, "width": image.shape[1], "height": image.shape[0]})
+
+    def _unmark(self, name: str) -> None:
+        """Repaint the corner an image model stamped its sparkle into."""
+        target = self.finished_dir / f"{name}.png"
+        image = io.read(target)
+        if image is None:
+            self._fail(404, "there is no generated image to clean")
+            return
+        if not self.options.inpaint_url:
+            self._fail(400, "no inpainter configured")
+            return
+        try:
+            cleaned = watermark.remove(image, self.options.inpaint_url)
+        except remote.InpaintError as exc:
+            self._fail(502, f"could not repaint the corner: {exc}")
+            return
+        io.write(cleaned, target)
+        self._json({"cleaned": True})
 
     def _add_photo(self, filename: str) -> None:
         """Cut another photograph out of a scan already in the library."""

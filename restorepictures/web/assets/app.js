@@ -180,6 +180,19 @@ function render() {
       actions.append(send);
       actions.append(button('↥', 'small', () => uploadResult(item)));
     }
+    if (item.hasFinished) {
+      const clean = button('Remove sparkle', 'small', async () => {
+        clean.disabled = true; clean.textContent = 'cleaning…';
+        try {
+          await api(`/api/unmark/${item.name}`, { method: 'POST' });
+          toast('Corner repainted', 'ok');
+          lastRender = '';
+          await refresh();
+        } catch (e) { toast(`Could not clean it: ${e.message}`, 'bad'); clean.disabled = false;
+                      clean.textContent = 'Remove sparkle'; }
+      });
+      actions.append(clean);
+    }
 
     actions.append(button('+', 'small', async () => {
       const made = await api(`/api/duplicate/${item.name}`, { method: 'POST' });
