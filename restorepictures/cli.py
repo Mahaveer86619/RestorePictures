@@ -14,6 +14,7 @@ from .config import (
     UPSCALE_PLUGIN,
     UPSCALE_SCALE,
     FINAL_DIR,
+    FINISHED_DIR,
     INPAINT_URL,
     MASK_DIR,
     OUT_DIR,
@@ -74,6 +75,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
     ui.add_argument("--final", type=Path, default=FINAL_DIR)
+    ui.add_argument("--finished", type=Path, default=FINISHED_DIR)
 
 
     ui.add_argument("--masks", type=Path, default=MASK_DIR)
@@ -291,7 +293,7 @@ def main(argv: list[str] | None = None) -> int:
 
         )
 
-        return web.serve(args.input, args.output, args.final, args.masks,
+        return web.serve(args.input, args.output, args.final, args.finished, args.masks,
 
                          options, args.host, args.port, not args.no_browser)
 

@@ -160,3 +160,6 @@ kbd { background: var(--panel-2); border: 1px solid var(--line); border-radius: 
 .toast.show { opacity: 1; }
 .toast.bad { border-color: var(--bad); color: var(--bad); }
 .toast.ok { border-color: var(--ok); }
+.card.finished { border-color: #6b5cff; }
+.badge.finished { color: #9d93ff; }
+

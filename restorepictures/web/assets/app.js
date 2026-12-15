@@ -9,6 +9,7 @@ let brush = 70;
 let painting = false;
 let history = [];
 let pollTimer = null;
+let providers = [];
 
 function toast(message, kind = '') {
   const t = el('toast');
@@ -66,8 +67,50 @@ function stateOf(item) {
   if (j && j.state === 'running') return ['running', j.stage || 'working'];
   if (j && j.state === 'queued') return ['queued', 'queued'];
   if (j && j.state === 'failed') return ['failed', 'failed'];
+  if (item.hasFinished) return ['finished', 'finished by AI'];
   if (item.hasFinal) return item.stale ? ['stale', 'out of date'] : ['done', 'restored'];
   return ['ready', 'not restored'];
+}
+
+async function sendToAi(item) {
+  const gemini = (providers.find((p) => p.name === 'gemini') || {});
+  if (gemini.ready) {
+    toast(`Sending ${item.name} to Gemini…`);
+    try {
+      await api(`/api/handoff/${item.name}`, {
+        method: 'POST', body: JSON.stringify({ provider: 'gemini' }),
+      });
+      toast('Gemini finished it', 'ok');
+      refresh();
+    } catch (e) { toast(`Gemini: ${e.message}`, 'bad'); }
+    return;
+  }
+  // No key yet: hand the user the bundle to run through any model themselves.
+  const res = await fetch(`/api/handoff/${item.name}`, {
+    method: 'POST', body: JSON.stringify({ provider: 'manual' }),
+  });
+  if (!res.ok) { toast('Could not build the bundle', 'bad'); return; }
+  const blob = await res.blob();
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `${item.name}_for_ai.zip`;
+  a.click();
+  toast('Downloaded. Run it through Gemini, then Upload result.', 'ok');
+}
+
+function uploadResult(item) {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = 'image/*';
+  input.onchange = async () => {
+    if (!input.files[0]) return;
+    try {
+      await api(`/api/finished/${item.name}`, { method: 'POST', body: input.files[0] });
+      toast('Saved as the finished photograph', 'ok');
+      refresh();
+    } catch (e) { toast(`Upload: ${e.message}`, 'bad'); }
+  };
+  input.click();
 }
 
 function render() {
@@ -84,7 +127,8 @@ function render() {
     card.className = 'card' + (['running', 'queued'].includes(cls) ? ' busy' : cls === 'done' ? ' done'
       : cls === 'stale' ? ' stale' : cls === 'failed' ? ' failed' : '');
 
-    const src = item.hasFinal ? `/api/final/${item.name}` : `/api/straight/${item.name}`;
+    const src = item.hasFinished ? `/api/finished/${item.name}`
+      : item.hasFinal ? `/api/final/${item.name}` : `/api/straight/${item.name}`;
     const size = item.cropSize;
     const sub = item.crop ? `${size ? `${size[0]} × ${size[1]}` : 'cropped'}` : 'whole scan';
     const err = item.job?.error ? `<div class="card-sub" style="color:var(--bad)">${item.job.error}</div>` : '';
@@ -105,6 +149,14 @@ function render() {
     const actions = card.querySelector('.card-actions');
     actions.append(button(item.hasFinal ? 'Compare' : 'Crop & mark', 'small primary',
       () => (item.hasFinal ? openViewer(item.name) : openEditor(item.name))));
+
+    if (item.hasFinal && !item.stale) {
+      const gemini = providers.find((p) => p.name === 'gemini');
+      actions.append(button(gemini?.ready ? 'Send to AI' : 'For AI', 'small',
+        () => sendToAi(item)));
+      actions.append(button('↥', 'small', () => uploadResult(item)));
+    }
+
     actions.append(button('+', 'small', async () => {
       const made = await api(`/api/duplicate/${item.name}`, { method: 'POST' });
       toast('Second photo from this scan — set its corners', 'ok');
@@ -158,7 +210,7 @@ el('downloadAll').onclick = () => {
   const done = state.items.filter((i) => i.hasFinal);
   done.forEach((item, i) => setTimeout(() => {
     const a = document.createElement('a');
-    a.href = `/api/final/${item.name}`;
+    a.href = (item.hasFinished ? '/api/finished/' : '/api/final/') + item.name;
     a.download = `${item.name}.png`;
     a.click();
   }, i * 400));
@@ -169,7 +221,10 @@ async function checkGpu() {
   try {
     const h = await api('/api/health');
     el('gpuDot').className = 'dot ' + (h.reachable ? 'ok' : 'bad');
-    el('gpuText').textContent = h.reachable ? 'AI ready' : 'AI offline — basic repair only';
+    providers = h.providers || [];
+    const gemini = providers.find((p) => p.name === 'gemini');
+    el('gpuText').textContent = (h.reachable ? 'Restore ready' : 'Restore offline')
+      + (gemini?.ready ? ' · Gemini connected' : ' · Gemini not set up');
   } catch {
     el('gpuDot').className = 'dot bad';
     el('gpuText').textContent = 'AI unknown';
@@ -206,7 +261,11 @@ async function openViewer(name) {
 
   const stamp = Date.now();
   await Promise.all([
-    new Promise((r) => { el('vwAfter').onload = r; el('vwAfter').src = `/api/final/${name}?t=${stamp}`; }),
+    new Promise((r) => {
+      el('vwAfter').onload = r;
+      const base = item.hasFinished ? '/api/finished/' : '/api/final/';
+      el('vwAfter').src = `${base}${name}?t=${stamp}`;
+    }),
     new Promise((r) => { el('vwBeforeImg').onload = r; el('vwBeforeImg').src = `/api/straight/${name}?t=${stamp}`; }),
   ]);
   setWipe(50);
@@ -216,7 +275,7 @@ el('vwClose').onclick = () => { el('viewer').hidden = true; viewing = null; };
 el('vwEdit').onclick = () => { el('viewer').hidden = true; openEditor(viewing); };
 el('vwDownload').onclick = () => {
   const a = document.createElement('a');
-  a.href = `/api/final/${viewing}`;
+  a.href = (state.items.find(i => i.name === viewing)?.hasFinished ? '/api/finished/' : '/api/final/') + viewing;
   a.download = `${viewing}.png`;
   a.click();
 };

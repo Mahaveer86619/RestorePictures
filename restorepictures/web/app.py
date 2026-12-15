@@ -11,9 +11,9 @@ import cv2
 import numpy as np
 
 from .. import crop as cropping
-from .. import io, remote
+from .. import handoff, io, providers, remote
 from ..analysis import damage, subject
-from ..config import Options
+from ..config import GEMINI_API_KEY, Options
 from .items import Store, safe_name
 from .jobs import Queue
 
@@ -33,6 +33,7 @@ class Handler(BaseHTTPRequestHandler):
     options: Options
     out_dir: Path
     final_dir: Path
+    finished_dir: Path
 
     server_version = "RestorePictures"
 
@@ -117,7 +118,8 @@ class Handler(BaseHTTPRequestHandler):
         if route == "/api/health":
             url = self.options.inpaint_url
             self._json({"url": url, "reachable": bool(url) and remote.available(url),
-                        "face_plugin": self.options.face_plugin})
+                        "face_plugin": self.options.face_plugin,
+                        "providers": [p.__dict__ for p in providers.available({"gemini_api_key": GEMINI_API_KEY})]})
             return
 
         if route.startswith("/api/scan/"):
@@ -125,7 +127,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         for prefix, kind in (("/api/source/", "source"), ("/api/final/", "final"),
-                             ("/api/straight/", "straight"),
+                             ("/api/straight/", "straight"), ("/api/finished/", "finished"),
                              ("/api/mask/", "mask"), ("/api/protect/", "protect")):
             if route.startswith(prefix):
                 self._serve_image(route[len(prefix):], kind)
@@ -189,6 +191,7 @@ class Handler(BaseHTTPRequestHandler):
                 "hasProtect": protect.exists(),
                 "hasFinal": final.exists(),
                 "stale": stale,
+                "hasFinished": (self.finished_dir / f"{item.name}.png").exists(),
                 "job": by_name.get(item.name),
             })
         items.sort(key=lambda i: (i["created"], i["name"]))
@@ -228,6 +231,14 @@ class Handler(BaseHTTPRequestHandler):
             if quad is not None:
                 image = quad.apply(image)
             self._send(io.encode(self._preview(image), ".jpg", 90), "image/jpeg")
+            return
+
+        if kind == "finished":
+            target = self.finished_dir / f"{name}.png"
+            if not target.exists():
+                self._fail(404, "not generated yet")
+                return
+            self._send(io.encode(self._preview(io.read(target)), ".jpg", 92), "image/jpeg")
             return
 
         if kind == "final":
@@ -273,6 +284,12 @@ class Handler(BaseHTTPRequestHandler):
                 handler(safe_name(route[len(prefix):]))
                 return
 
+        if route.startswith("/api/handoff/"):
+            self._handoff(safe_name(route[len("/api/handoff/"):]))
+            return
+        if route.startswith("/api/finished/"):
+            self._accept_finished(safe_name(route[len("/api/finished/"):]))
+            return
         if route.startswith("/api/add-photo/"):
             self._add_photo(route[len("/api/add-photo/"):].split("?")[0])
             return
@@ -391,6 +408,71 @@ class Handler(BaseHTTPRequestHandler):
             queued += int(created)
         self._json({"queued": queued})
 
+    def _bundle_for(self, name: str):
+        final = self.final_dir / f"{name}.{self.options.fmt}"
+        restored = io.read(final)
+        if restored is None:
+            return None
+        return handoff.build(name, restored, mask_dir=self.store.mask_dir)
+
+    def _handoff(self, name: str) -> None:
+        """Last stage: send the photograph and its damage map to an image model."""
+        if self.store.get(name) is None:
+            self._fail(404, "unknown photo")
+            return
+
+        bundle = self._bundle_for(name)
+        if bundle is None:
+            self._fail(409, "restore it first, then hand it to the AI")
+            return
+
+        try:
+            payload = json.loads((self._body() or b"{}").decode("utf-8"))
+        except ValueError:
+            payload = {}
+        provider = payload.get("provider", "manual")
+
+        if provider == "manual":
+            body = handoff.to_zip(bundle)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Disposition", f'attachment; filename="{name}_for_ai.zip"')
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if provider == "gemini":
+            if not GEMINI_API_KEY:
+                self._fail(400, "no gemini_api_key in local.json")
+                return
+            try:
+                result = providers.send_to_gemini(bundle, GEMINI_API_KEY)
+            except providers.HandoffError as exc:
+                self._fail(502, str(exc))
+                return
+            io.write(result, self.finished_dir / f"{name}.png")
+            self._json({"finished": True, "width": result.shape[1], "height": result.shape[0]})
+            return
+
+        self._fail(400, f"unknown provider {provider!r}")
+
+    def _accept_finished(self, name: str) -> None:
+        """Take back an image the user generated elsewhere."""
+        if self.store.get(name) is None:
+            self._fail(404, "unknown photo")
+            return
+        body = self._body()
+        if body is None:
+            self._fail(413, "empty or oversized upload")
+            return
+        image = cv2.imdecode(np.frombuffer(body, np.uint8), cv2.IMREAD_COLOR)
+        if image is None:
+            self._fail(400, "that file is not an image")
+            return
+        io.write(image, self.finished_dir / f"{name}.png")
+        self._json({"finished": True, "width": image.shape[1], "height": image.shape[0]})
+
     def _add_photo(self, filename: str) -> None:
         """Cut another photograph out of a scan already in the library."""
         safe = safe_name(Path(filename).stem) + Path(filename).suffix.lower()
@@ -424,9 +506,9 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"deleted": self.store.remove(name)})
 
 
-def serve(raw_dir: Path, out_dir: Path, final_dir: Path, mask_dir: Path,
+def serve(raw_dir: Path, out_dir: Path, final_dir: Path, finished_dir: Path, mask_dir: Path,
           options: Options, host: str, port: int, open_browser: bool = True) -> int:
-    for directory in (raw_dir, out_dir, final_dir, mask_dir):
+    for directory in (raw_dir, out_dir, final_dir, finished_dir, mask_dir):
         directory.mkdir(parents=True, exist_ok=True)
 
     store = Store(raw_dir=raw_dir, mask_dir=mask_dir)
@@ -437,6 +519,7 @@ def serve(raw_dir: Path, out_dir: Path, final_dir: Path, mask_dir: Path,
     Handler.options = options
     Handler.out_dir = out_dir
     Handler.final_dir = final_dir
+    Handler.finished_dir = finished_dir
 
     server = ThreadingHTTPServer((host, port), Handler)
     url = f"http://{host}:{port}/"

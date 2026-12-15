@@ -8,6 +8,9 @@ ROOT = Path(__file__).resolve().parent.parent
 RAW_DIR = ROOT / "raw-input"
 OUT_DIR = ROOT / "processed-output"
 FINAL_DIR = OUT_DIR / "final"
+# Where the last, AI-regenerated version lands. Kept apart from final/ so the
+# conventional result is never overwritten by a generated one.
+FINISHED_DIR = OUT_DIR / "finished"
 MASK_DIR = ROOT / "masks"
 MODEL_DIR = ROOT / "models"
 
@@ -34,6 +37,7 @@ def _local_setting(key: str, fallback: str) -> str:
 
 
 INPAINT_URL = _local_setting("inpaint_url", "http://127.0.0.1:8080")
+GEMINI_API_KEY = _local_setting("gemini_api_key", "")
 # GFPGAN beat RestoreFormer on the first real print: it rebuilt hair and left far
 # less mould crust on the face. Both are available; see docs/faces.md.
 FACE_PLUGIN = "GFPGAN"
