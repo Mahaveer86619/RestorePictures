@@ -22,26 +22,46 @@ since each scan's previous crops are replaced rather than duplicated.
 The folder is re-read every few seconds, so you can keep scanning into it with
 the tool open and new pages appear in the list on their own.
 
-## Why the pipeline's own detector does not work here
+## Album type
+
+The tool has two detectors, because two albums in this collection needed
+genuinely different approaches, and picking the wrong one wastes your time
+rather than merely losing accuracy. The choice is in the header and is
+remembered per album.
+
+### photos mounted on a page
+
+For small, vivid prints stuck onto a page with space around them. **Colour**
+separates them: measured on the wedding album, chroma sits below 5 across the
+page, the mould and the open-lid background, and above 14 inside a photograph.
+So it thresholds blurred Lab chroma at 14, opens to drop specks, then closes
+hard — a photograph contains neutral patches, a white shirt or a grey sky, that
+must not break it into pieces — and takes the minimum-area rectangle of each
+blob, grown 3%.
+
+### one photo per page
+
+For albums where a single print fills each page. The puri album is this shape,
+and it is also **faded**: chroma there peaks around 7 to 11, so the threshold
+above finds a bright sari and misses the photograph around it.
+
+What is reliable in that case is the structure rather than the content. The
+backdrop is sampled from the edges of the scan — the lid cannot close over a
+bound book, so it is whatever the room is, not white — and everything far from
+that colour in Lab is the album. The fold is the row across the album carrying
+the least detail, and each side of it becomes a page, inset slightly.
+
+This proposes one box per page whether or not a photograph is mounted there, so
+a blank page gets a box you delete.
+
+## Why the pipeline's own detector works for neither
 
 `analysis/detect.py` looks for prints lying on an empty scanner bed: near-white,
 neutral, filling the border. That is the wrong picture of this job twice over.
-The lid cannot close over a bound album, so the background is whatever the room
-is rather than a white bed; and the Epson has already cropped to the book, so
-there is no border to find. On the wedding scans `looks_like_bed_scan` returns
-false and the background mask covers 99.9% of the frame.
-
-What actually separates a photograph from its surroundings on an album page is
-**colour**. Measured on those scans, chroma sits below 5 across the page, the
-mould and the open-lid background, and above 14 inside a photograph. So the
-detector thresholds blurred Lab chroma at 14, opens to drop specks, then closes
-hard — a photograph contains neutral patches, a white shirt or a grey sky, that
-must not break it into pieces — and takes the minimum-area rectangle of each
-surviving blob, grown 3%. Erring generous is deliberate: pulling a corner in is
-easier than hunting for an edge that was cut off.
-
-This keys on colour, so a black-and-white photograph mounted on a pale page will
-be missed. Add a box by hand for those.
+The lid cannot close over a bound album, so the background is the room rather
+than a white bed; and the Epson has already cropped to the book, so there is no
+border to find. On the wedding scans `looks_like_bed_scan` returns false and the
+background mask covers 99.9% of the frame.
 
 ## Which way is up
 
@@ -64,8 +84,13 @@ abstained on the rest.
 
 Two photographs mounted touching each other come back as one box, because there
 is no neutral gutter between them for the close operation to leave open.
-Shrinking the kernel does not separate them. Use **Add a box** and drag, which is
-two drags and faster than any heuristic worth writing.
+Shrinking the kernel does not separate them, and four kernel sizes were tried.
+Press **Split**, which cuts the selected box in half the long way, then drag the
+edges to fit.
+
+Both detectors propose; neither decides. A black-and-white print on a pale page
+will be missed by the colour detector, and a page-filling detector will happily
+box a blank page. Adjusting is the point.
 
 ## Afterwards
 

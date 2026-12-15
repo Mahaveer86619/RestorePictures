@@ -39,6 +39,16 @@ GROW = 0.03
 PREVIEW_MAX = 1400
 STATE_NAME = "autocrop.json"
 
+# Two albums, two different jobs. MOUNTED is for small vivid prints stuck on a
+# page, where colour alone separates them. PAGES is for albums where one print
+# fills each page and the prints are too faded for colour to find: there the
+# reliable structure is the album against the backdrop, split at the fold.
+MOUNTED, PAGES = "mounted", "pages"
+MODES = (MOUNTED, PAGES)
+
+BACKDROP_TOLERANCE = 22.0
+PAGE_INSET = 0.035
+
 
 # ---- finding the photographs ------------------------------------------------
 
@@ -100,6 +110,85 @@ def _face_confidence(image: np.ndarray) -> float:
     return sum(float(f[14]) for f in faces if min(f[2], f[3]) > floor)
 
 
+def _largest_component(mask: np.ndarray) -> np.ndarray | None:
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
+    if count < 2:
+        return None
+    biggest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    return (labels == biggest).astype(np.uint8) * 255
+
+
+def _album_mask(small: np.ndarray) -> np.ndarray | None:
+    """The album, found as whatever is not the surface it is lying on.
+
+    The backdrop is sampled from the edges of the scan rather than assumed to be
+    white, because the lid cannot close over a bound book and the colour is
+    whatever the room happens to be.
+    """
+    lab = cv2.cvtColor(cv2.GaussianBlur(small, (7, 7), 0), cv2.COLOR_BGR2LAB).astype(np.float32)
+    height, width = lab.shape[:2]
+    edge = max(4, int(min(height, width) * 0.02))
+    border = np.vstack([lab[:edge].reshape(-1, 3), lab[-edge:].reshape(-1, 3),
+                        lab[:, :edge].reshape(-1, 3), lab[:, -edge:].reshape(-1, 3)])
+    backdrop = np.median(border, axis=0)
+
+    mask = (np.linalg.norm(lab - backdrop, axis=2) > BACKDROP_TOLERANCE).astype(np.uint8) * 255
+    k = max(3, (max(height, width) // 70) | 1)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((k, k), np.uint8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((k * 2 + 1, k * 2 + 1), np.uint8))
+    return _largest_component(mask)
+
+
+def _fold_row(small: np.ndarray, album: np.ndarray) -> int | None:
+    """The row across the album carrying the least picture: the gutter."""
+    grey = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    mean = cv2.boxFilter(grey, -1, (15, 15))
+    rough = np.sqrt(np.maximum(cv2.boxFilter(grey * grey, -1, (15, 15)) - mean * mean, 0))
+
+    rows = np.where(album.any(axis=1))[0]
+    if len(rows) == 0:
+        return None
+    top, bottom = int(rows.min()), int(rows.max())
+    lo, hi = int(top + (bottom - top) * 0.3), int(top + (bottom - top) * 0.7)
+    if hi <= lo:
+        return None
+    scores = [float(rough[y][album[y] > 0].mean()) if (album[y] > 0).sum() > 10 else 1e9
+              for y in range(lo, hi)]
+    return lo + int(np.argmin(scores))
+
+
+def find_pages(image: np.ndarray) -> list[list[list[float]]]:
+    """One box per album page, for albums where a print fills the page."""
+    scale = WORK / max(image.shape[:2])
+    small = cv2.resize(image, (int(image.shape[1] * scale), int(image.shape[0] * scale)),
+                       interpolation=cv2.INTER_AREA)
+    album = _album_mask(small)
+    if album is None:
+        return []
+
+    rows = np.where(album.any(axis=1))[0]
+    top, bottom = int(rows.min()), int(rows.max())
+    split = _fold_row(small, album)
+    bands = [(top, split), (split, bottom)] if split and top < split < bottom else [(top, bottom)]
+
+    out = []
+    for y0, y1 in bands:
+        band = album[y0:y1]
+        cols = np.where(band.any(axis=0))[0]
+        within = np.where(band.any(axis=1))[0]
+        if len(cols) == 0 or len(within) == 0:
+            continue
+        x0, x1 = int(cols.min()), int(cols.max())
+        ya, yb = y0 + int(within.min()), y0 + int(within.max())
+        if min(x1 - x0, yb - ya) < 60:
+            continue
+        pad_x, pad_y = (x1 - x0) * PAGE_INSET, (yb - ya) * PAGE_INSET
+        corners = [[x0 + pad_x, ya + pad_y], [x1 - pad_x, ya + pad_y],
+                   [x1 - pad_x, yb - pad_y], [x0 + pad_x, yb - pad_y]]
+        out.append([[round(x / scale, 1), round(y / scale, 1)] for x, y in corners])
+    return out
+
+
 def upright_turn(image: np.ndarray, points) -> int:
     """Which quarter turn puts the faces the right way up, or 0 if unsure.
 
@@ -126,8 +215,9 @@ def upright_turn(image: np.ndarray, points) -> int:
     return best
 
 
-def propose(image: np.ndarray) -> list[dict]:
-    return [{"points": pts, "rotate": upright_turn(image, pts)} for pts in find_quads(image)]
+def propose(image: np.ndarray, mode: str = MOUNTED) -> list[dict]:
+    boxes = find_pages(image) if mode == PAGES else find_quads(image)
+    return [{"points": pts, "rotate": upright_turn(image, pts)} for pts in boxes]
 
 
 # ---- state ------------------------------------------------------------------
@@ -141,6 +231,7 @@ class Album:
         self.state_dir = state_dir
         self.lock = threading.RLock()
         self.boxes: dict[str, list[dict]] = {}
+        self.mode = MOUNTED
         self.out.mkdir(parents=True, exist_ok=True)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self._load()
@@ -152,17 +243,29 @@ class Album:
         return self.state_dir / STATE_NAME
 
     def _load(self) -> None:
-        if self.state_path.exists():
-            try:
-                self.boxes = json.loads(self.state_path.read_text(encoding="utf-8"))
-            except ValueError:
-                self.boxes = {}
+        if not self.state_path.exists():
+            return
+        try:
+            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except ValueError:
+            return
+        if isinstance(raw, dict) and "scans" in raw:
+            self.mode = raw.get("mode", MOUNTED)
+            self.boxes = raw.get("scans", {})
+        else:
+            self.boxes = raw if isinstance(raw, dict) else {}
 
     def save(self) -> None:
         with self.lock:
+            payload = {"mode": self.mode, "scans": self.boxes}
             temp = self.state_path.with_suffix(".tmp")
-            temp.write_text(json.dumps(self.boxes, indent=1), encoding="utf-8")
+            temp.write_text(json.dumps(payload, indent=1), encoding="utf-8")
             temp.replace(self.state_path)
+
+    def set_mode(self, mode: str) -> None:
+        with self.lock:
+            self.mode = mode if mode in MODES else MOUNTED
+        self.save()
 
     def files(self) -> list[Path]:
         """Re-read every time: the folder is being scanned into while this runs."""
@@ -182,7 +285,7 @@ class Album:
         image = self.image(name)
         if image is None:
             return []
-        boxes = propose(image)
+        boxes = propose(image, self.mode)
         with self.lock:
             self.boxes[name] = boxes
         self.save()
@@ -284,7 +387,8 @@ class Handler(BaseHTTPRequestHandler):
                     "boxes": album.boxes.get(name, []),
                     "exported": [p.name for p in album.exports_of(name)],
                 })
-            self._json({"scans": out, "src": str(album.src), "out": str(album.out)})
+            self._json({"scans": out, "src": str(album.src), "out": str(album.out),
+                        "mode": album.mode})
             return
 
         if route.startswith("/api/preview/"):
@@ -329,6 +433,19 @@ class Handler(BaseHTTPRequestHandler):
 
         if route.startswith("/api/detect/"):
             self._json({"boxes": self.album.detect(route[len("/api/detect/"):])})
+            return
+
+        if route == "/api/mode":
+            payload = json.loads(self._body() or b"{}")
+            self.album.set_mode(payload.get("mode", MOUNTED))
+            redo = []
+            if payload.get("redetect"):
+                for path in self.album.files():
+                    # Anything already exported has been looked at, so leave it be.
+                    if not self.album.exports_of(path.name):
+                        self.album.detect(path.name)
+                        redo.append(path.name)
+            self._json({"mode": self.album.mode, "redetected": redo})
             return
 
         if route.startswith("/api/boxes/"):
@@ -411,12 +528,20 @@ footer { padding:9px 16px; border-top:1px solid var(--line); background:var(--pa
 .toast.ok { border-color:var(--ok); }
 .thumbs { display:flex; gap:8px; padding:8px 16px; overflow-x:auto; border-top:1px solid var(--line); }
 .thumbs img { height:96px; border:1px solid var(--line); border-radius:6px; }
+select { font:inherit; background:var(--panel2); color:var(--ink); border:1px solid var(--line);
+         border-radius:8px; padding:4px 7px; margin-left:6px; }
 </style></head><body>
 
 <header class="bar">
   <span class="brand">Album auto-cropper</span>
   <span class="path" id="paths"></span>
   <span class="grow"></span>
+  <label class="path">Album type
+    <select id="mode">
+      <option value="mounted">photos mounted on a page</option>
+      <option value="pages">one photo per page</option>
+    </select>
+  </label>
   <button class="small" id="rescan">Re-detect this scan</button>
   <button class="primary" id="exportAll">Export all</button>
 </header>
@@ -431,6 +556,7 @@ footer { padding:9px 16px; border-top:1px solid var(--line); background:var(--pa
       <button class="small" id="turnL">&#8634;</button>
       <button class="small" id="turnR">&#8635;</button>
       <button class="small" id="addBox">Add a box</button>
+      <button class="small" id="splitBox">Split</button>
       <button class="small" id="delBox">Remove selected</button>
       <button class="primary" id="exportOne">Export this scan</button>
     </div>
@@ -469,6 +595,7 @@ async function refresh(keep=true) {
   const data = await api('/api/scans');
   scans = data.scans;
   el('paths').textContent = data.src + '  \u2192  ' + data.out;
+  if (data.mode && el('mode').value !== data.mode) el('mode').value = data.mode;
   const list = el('list'); list.innerHTML = '';
   for (const s of scans) {
     const row = document.createElement('div');
@@ -582,6 +709,25 @@ el('addBox').onclick = () => {
   boxes.push({ points: [[w*.3,h*.3],[w*.7,h*.3],[w*.7,h*.7],[w*.3,h*.7]], rotate: 0 });
   selected = boxes.length - 1; draw(); save();
 };
+// Two prints mounted touching have no gap between them to find, so splitting a
+// box by hand is quicker than any heuristic worth writing.
+el('splitBox').onclick = () => {
+  const box = boxes[selected];
+  if (!box) return;
+  const p = box.points;
+  const mid = (a, b) => [(a[0]+b[0])/2, (a[1]+b[1])/2];
+  const side = (a, b) => Math.hypot(a[0]-b[0], a[1]-b[1]);
+  // Cut across the longer way round, which is where a second print will be.
+  const horizontal = side(p[0], p[1]) < side(p[1], p[2]);
+  const [a, b, c, d] = p;
+  const parts = horizontal
+    ? [[a, b, mid(b, c), mid(a, d)], [mid(a, d), mid(b, c), c, d]]
+    : [[a, mid(a, b), mid(d, c), d], [mid(a, b), b, c, mid(d, c)]];
+  boxes.splice(selected, 1, ...parts.map((pts) => ({ points: pts, rotate: box.rotate || 0 })));
+  draw(); save();
+  toast('Split in two \u2014 drag the edges to fit');
+};
+
 el('delBox').onclick = () => {
   if (!boxes.length) return;
   boxes.splice(selected, 1); selected = Math.max(0, selected - 1); draw(); save();
@@ -593,6 +739,14 @@ const turn = (by) => {
 };
 el('turnL').onclick = () => turn(-90);
 el('turnR').onclick = () => turn(90);
+
+el('mode').onchange = async () => {
+  const r = await api('/api/mode', { method: 'POST',
+    body: JSON.stringify({ mode: el('mode').value, redetect: true }) });
+  toast(`Re-detected ${r.redetected.length} scan(s)`, 'ok');
+  await refresh();
+  if (current) await open(current);
+};
 
 el('rescan').onclick = async () => {
   if (!current) return;
