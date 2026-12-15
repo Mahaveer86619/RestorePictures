@@ -59,8 +59,15 @@ def _explain(exc: urllib.error.HTTPError) -> str:
         detail = ""
 
     if exc.code == 429:
-        return ("Gemini is out of quota for now. The free tier allows only a few images "
-                "a day; wait for it to reset, or add billing in Google AI Studio.")
+        # "limit: 0" is not a used-up allowance, it is no allowance: image models
+        # are not on the free tier at all, so waiting for the reset Google
+        # suggests achieves nothing. Say so rather than send the user to bed.
+        if "limit: 0" in detail:
+            return ("Image generation is not included in the Gemini free tier - the quota "
+                    "is zero per day, not used up. Enable billing on the project, or run "
+                    "the bundle through the Gemini app by hand.")
+        return ("Gemini is rate limited right now. Wait for the quota to reset, or add "
+                "billing in Google AI Studio.")
     if exc.code in (400, 401, 403) and "API key" in detail:
         return "Gemini rejected the API key. Check gemini_api_key in local.json."
     if exc.code == 404:

@@ -19,3 +19,4 @@ local.json
 
 # Scratch output from tools/autocrop.py.
 cropped-output/
+handoff-outbox/
