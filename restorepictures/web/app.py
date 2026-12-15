@@ -14,7 +14,7 @@ import numpy as np
 from .. import crop as cropping
 from .. import handoff, io, providers, remote
 from ..analysis import damage, subject
-from ..config import GEMINI_API_KEY, Options
+from ..config import GEMINI_API_KEY, GEMINI_IMAGE_SIZE, GEMINI_MODEL, Options
 from .items import Store, safe_name
 from .jobs import Queue
 
@@ -181,7 +181,9 @@ class Handler(BaseHTTPRequestHandler):
             url = self.options.inpaint_url
             self._json({"url": url, "reachable": bool(url) and remote.available(url),
                         "face_plugin": self.options.face_plugin,
-                        "providers": [p.__dict__ for p in providers.available({"gemini_api_key": GEMINI_API_KEY})]})
+                        "providers": [p.__dict__ for p in providers.available(
+                            {"gemini_api_key": GEMINI_API_KEY, "model": GEMINI_MODEL,
+                             "image_size": GEMINI_IMAGE_SIZE})]})
             return
 
         if route.startswith("/api/scan/"):
@@ -533,7 +535,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._fail(400, "no gemini_api_key in local.json")
                 return
             try:
-                result = providers.send_to_gemini(bundle, GEMINI_API_KEY)
+                result = providers.send_to_gemini(
+                    bundle, GEMINI_API_KEY,
+                    model=payload.get("model") or GEMINI_MODEL,
+                    image_size=payload.get("imageSize") or GEMINI_IMAGE_SIZE,
+                    guided=payload.get("guided", True),
+                )
             except providers.HandoffError as exc:
                 self._fail(502, str(exc))
                 return

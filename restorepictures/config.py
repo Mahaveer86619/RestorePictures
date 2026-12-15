@@ -38,6 +38,10 @@ def _local_setting(key: str, fallback: str) -> str:
 
 INPAINT_URL = _local_setting("inpaint_url", "http://127.0.0.1:8080")
 GEMINI_API_KEY = _local_setting("gemini_api_key", "")
+# Nano Banana Pro. It bills 1K and 2K output at the same 1120 tokens, and 2K is
+# about 4 MP, comfortably above a 600 dpi scan, so asking for less buys nothing.
+GEMINI_MODEL = _local_setting("gemini_model", "gemini-3-pro-image")
+GEMINI_IMAGE_SIZE = _local_setting("gemini_image_size", "2K")
 # GFPGAN beat RestoreFormer on the first real print: it rebuilt hair and left far
 # less mould crust on the face. Both are available; see docs/faces.md.
 FACE_PLUGIN = "GFPGAN"

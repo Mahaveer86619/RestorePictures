@@ -13,10 +13,10 @@ from . import io
 from .handoff import Bundle
 
 TIMEOUT = 300
-MODEL = "gemini-2.5-flash-image"
-GEMINI_URL = (
-    f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
-)
+ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+# What the user got from the Gemini app by hand, with no guidance at all. Kept so
+# the guided prompt can be judged against it rather than assumed better.
+PLAIN_PROMPT = "Restore this photo."
 
 
 class HandoffError(RuntimeError):
@@ -45,7 +45,8 @@ def available(settings: dict) -> list[Provider]:
             name="gemini",
             label="Send to Gemini",
             ready=bool(gemini_key),
-            note="Automatic" if gemini_key else "Needs gemini_api_key in local.json",
+            note=(f"{settings.get('model', '?')} at {settings.get('image_size', '?')}"
+                  if gemini_key else "Needs gemini_api_key in local.json"),
         ),
     ]
 
@@ -63,7 +64,7 @@ def _explain(exc: urllib.error.HTTPError) -> str:
     if exc.code in (400, 401, 403) and "API key" in detail:
         return "Gemini rejected the API key. Check gemini_api_key in local.json."
     if exc.code == 404:
-        return f"Gemini has no model called {MODEL}. The name may have changed."
+        return "Gemini has no such model. Check gemini_model in local.json."
     short = detail.split(". ")[0][:200] or f"HTTP {exc.code}"
     return f"Gemini refused it: {short}"
 
@@ -77,21 +78,29 @@ def _image_part(image: np.ndarray) -> dict:
     }
 
 
-def send_to_gemini(bundle: Bundle, api_key: str) -> np.ndarray:
-    """Hand the photograph and its damage map to Gemini and take back the image."""
+def send_to_gemini(bundle: Bundle, api_key: str, model: str = "gemini-3-pro-image",
+                   image_size: str = "2K", guided: bool = True) -> np.ndarray:
+    """Hand the photograph and its damage map to Gemini and take back the image.
+
+    An image costs a flat 258 input tokens whatever its resolution, so the frame
+    is always sent at full size. `guided` picks between the damage-marked, fully
+    instructed bundle and the bare "restore this photo" that produced the result
+    the user liked; both are one request, so they can be compared directly.
+    """
+    parts = ([{"text": bundle.prompt}, _image_part(bundle.restored), _image_part(bundle.tinted)]
+             if guided else
+             [{"text": PLAIN_PROMPT}, _image_part(bundle.restored)])
+
     payload = {
-        "contents": [{
-            "parts": [
-                {"text": bundle.prompt},
-                _image_part(bundle.restored),
-                _image_part(bundle.tinted),
-            ]
-        }],
-        "generationConfig": {"responseModalities": ["IMAGE"]},
+        "contents": [{"parts": parts}],
+        "generationConfig": {
+            "responseModalities": ["IMAGE"],
+            "imageConfig": {"imageSize": image_size},
+        },
     }
 
     request = urllib.request.Request(
-        f"{GEMINI_URL}?key={api_key}",
+        f"{ENDPOINT.format(model=model)}?key={api_key}",
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
