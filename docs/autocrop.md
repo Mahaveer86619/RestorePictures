@@ -9,8 +9,15 @@ to the scan folder.
 python tools/autocrop.py --src "C:/Users/pmaha/Pictures/Scans/mona-chitta-wedding"
 ```
 
-Opens on <http://127.0.0.1:8766>. Crops land in `cropped-output/<album>/`, which
-is git-ignored. `--out` moves them, `--port` moves the server.
+Opens on <http://127.0.0.1:8766>. Crops land straight in the restore project's
+`raw-input/`, so an exported photograph is ready to restore without being copied
+anywhere. `--out` moves them, `--port` moves the server.
+
+The adjusted boxes are kept apart from the crops, in
+`cropped-output/<album>/autocrop.json`, because raw-input has to hold
+photographs and nothing else. They are saved on every drag; exporting is a
+separate step you press, and it is safe to press again after more scanning,
+since each scan's previous crops are replaced rather than duplicated.
 
 The folder is re-read every few seconds, so you can keep scanning into it with
 the tool open and new pages appear in the list on their own.

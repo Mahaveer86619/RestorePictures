@@ -135,17 +135,21 @@ def propose(image: np.ndarray) -> list[dict]:
 class Album:
     """The scans on disk and the boxes proposed or adjusted for each."""
 
-    def __init__(self, src: Path, out: Path):
+    def __init__(self, src: Path, out: Path, state_dir: Path):
         self.src = src
         self.out = out
+        self.state_dir = state_dir
         self.lock = threading.RLock()
         self.boxes: dict[str, list[dict]] = {}
         self.out.mkdir(parents=True, exist_ok=True)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
         self._load()
 
     @property
     def state_path(self) -> Path:
-        return self.out / STATE_NAME
+        # Kept apart from the export folder: exports go into the restore
+        # project's raw-input, which must hold photographs and nothing else.
+        return self.state_dir / STATE_NAME
 
     def _load(self) -> None:
         if self.state_path.exists():
@@ -630,7 +634,8 @@ setInterval(() => refresh(true), 5000);
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--src", type=Path, required=True, help="folder of album scans")
-    parser.add_argument("--out", type=Path, default=None, help="where the cropped photos go")
+    parser.add_argument("--out", type=Path, default=None,
+                        help="where the cropped photos go (default: the restore project's raw-input)")
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
@@ -639,9 +644,13 @@ def main() -> int:
     if not src.is_dir():
         print(f"no such folder: {src}")
         return 1
-    out = (args.out or Path(__file__).resolve().parent.parent / "cropped-output" / src.name).resolve()
+    project = Path(__file__).resolve().parent.parent
+    # Straight into the restore project, so a crop is ready to restore the
+    # moment it is exported and nothing has to be copied by hand.
+    out = (args.out or project / "raw-input").resolve()
+    state_dir = (project / "cropped-output" / src.name).resolve()
 
-    Handler.album = Album(src, out)
+    Handler.album = Album(src, out, state_dir)
     try:
         server = Server(("127.0.0.1", args.port), Handler)
     except OSError as exc:
@@ -652,6 +661,7 @@ def main() -> int:
     print(f"Album auto-cropper on {url}")
     print(f"  scans   {src}  (re-read while you keep scanning)")
     print(f"  crops   {out}")
+    print(f"  boxes   {state_dir / STATE_NAME}")
     print("Ctrl+C to stop")
     if not args.no_browser:
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()
