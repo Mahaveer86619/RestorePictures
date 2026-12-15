@@ -17,3 +17,5 @@ masks/*
 # Machine addresses and anything else local to this install.
 local.json
 
+# Scratch output from tools/autocrop.py.
+cropped-output/

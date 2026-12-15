@@ -12,6 +12,8 @@
   and where CodeFormer stands.
 - [local-models.md](local-models.md) — what runs on a GTX 1080 Ti, which packages
   are abandoned, and why CUDA 13 is the wrong choice here.
+- [autocrop.md](autocrop.md) - the album auto-cropper, a scratch tool for turning
+  album-page scans into straightened photographs.
 - [ai-handoff.md](ai-handoff.md) — the image/mask contract for batch use.
 - [scanning.md](scanning.md) — how to capture scans worth restoring.
 - [roadmap.md](roadmap.md) — what is still missing.
