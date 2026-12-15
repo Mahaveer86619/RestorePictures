@@ -6,9 +6,12 @@ of the frame, and the photographs sit mounted inside the page. Bed detection has
 nothing to grip on; what separates a photograph from its surroundings here is
 colour. Page, mould and the open-lid background are all near-neutral.
 
-Run it, adjust the proposed corners, export. It never writes to the scan folder.
+Point it at the folder holding your albums, adjust the proposed corners, export.
+Every subfolder is an album, bar the ones named with --ignore. Folders that
+appear while it is running are picked up on their own. It never writes to the
+scan folders.
 
-    python tools/autocrop.py --src "C:/Users/pmaha/Pictures/Scans/mona-chitta-wedding"
+    python tools/autocrop.py --root "C:/Users/pmaha/Pictures/Scans"
 """
 from __future__ import annotations
 
@@ -323,10 +326,47 @@ class Album:
         return written
 
 
+class Library:
+    """Every album folder under one root, found again on each look.
+
+    Folders appear while this is running - a new album is just a new folder -
+    so the list is never cached, and an Album is built the first time one is
+    asked for and then kept for its boxes.
+    """
+
+    def __init__(self, root: Path, out: Path, state_root: Path, ignore: set[str]):
+        self.root = root
+        self.out = out
+        self.state_root = state_root
+        self.ignore = {name.lower() for name in ignore}
+        self.lock = threading.RLock()
+        self.albums: dict[str, Album] = {}
+
+    def names(self) -> list[str]:
+        if not self.root.is_dir():
+            return []
+        return sorted(
+            d.name for d in self.root.iterdir()
+            if d.is_dir() and d.name.lower() not in self.ignore and not d.name.startswith(".")
+        )
+
+    def album(self, name: str) -> Album | None:
+        if name not in self.names():
+            return None
+        with self.lock:
+            if name not in self.albums:
+                self.albums[name] = Album(self.root / name, self.out, self.state_root / name)
+            return self.albums[name]
+
+    def all(self) -> list[tuple[str, Album]]:
+        return [(name, album) for name in self.names()
+                if (album := self.album(name)) is not None]
+
+
 # ---- server -----------------------------------------------------------------
 
 class Handler(BaseHTTPRequestHandler):
-    album: Album
+    library: Library
     server_version = "AlbumAutocrop"
 
     def log_message(self, *args) -> None:
@@ -375,37 +415,36 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/scans":
-            album = self.album
-            out = []
-            for path in album.files():
-                name = path.name
-                if name not in album.boxes:
-                    album.detect(name)
-                out.append({
-                    "name": name,
-                    "added": path.stat().st_mtime,
-                    "boxes": album.boxes.get(name, []),
-                    "exported": [p.name for p in album.exports_of(name)],
-                })
-            self._json({"scans": out, "src": str(album.src), "out": str(album.out),
-                        "mode": album.mode})
+            albums = []
+            for name, album in self.library.all():
+                scans = []
+                for path in album.files():
+                    if path.name not in album.boxes:
+                        album.detect(path.name)
+                    scans.append({
+                        "name": path.name,
+                        "added": path.stat().st_mtime,
+                        "boxes": album.boxes.get(path.name, []),
+                        "exported": [p.name for p in album.exports_of(path.name)],
+                    })
+                albums.append({"album": name, "mode": album.mode, "scans": scans})
+            self._json({"albums": albums, "root": str(self.library.root),
+                        "out": str(self.library.out),
+                        "ignored": sorted(self.library.ignore)})
             return
 
         if route.startswith("/api/preview/"):
-            name = route[len("/api/preview/"):]
-            image = self.album.image(name)
+            album, name = self._target(route, "/api/preview/")
+            image = None if album is None else album.image(name)
             if image is None:
                 self._json({"error": "no such scan"}, 404)
                 return
-            scale = PREVIEW_MAX / max(image.shape[:2])
-            if scale < 1:
-                image = cv2.resize(image, (int(image.shape[1] * scale), int(image.shape[0] * scale)),
-                                   interpolation=cv2.INTER_AREA)
-            self._send(io.encode(image, ".jpg", 86), "image/jpeg")
+            self._send(io.encode(self._shrink(image), ".jpg", 86), "image/jpeg")
             return
 
         if route.startswith("/api/size/"):
-            image = self.album.image(route[len("/api/size/"):])
+            album, name = self._target(route, "/api/size/")
+            image = None if album is None else album.image(name)
             if image is None:
                 self._json({"error": "no such scan"}, 404)
                 return
@@ -414,56 +453,87 @@ class Handler(BaseHTTPRequestHandler):
 
         if route.startswith("/api/crop/"):
             name = route[len("/api/crop/"):]
-            target = self.album.out / name
-            if target.parent != self.album.out or not target.exists():
+            target = self.library.out / name
+            if target.parent != self.library.out or not target.exists():
                 self._json({"error": "not exported"}, 404)
                 return
             image = io.read(target)
-            scale = PREVIEW_MAX / max(image.shape[:2])
-            if scale < 1:
-                image = cv2.resize(image, (int(image.shape[1] * scale), int(image.shape[0] * scale)),
-                                   interpolation=cv2.INTER_AREA)
-            self._send(io.encode(image, ".jpg", 88), "image/jpeg")
+            if image is None:
+                self._json({"error": "cannot read it back"}, 404)
+                return
+            self._send(io.encode(self._shrink(image), ".jpg", 88), "image/jpeg")
             return
 
         self._json({"error": "no such page"}, 404)
+
+    def _shrink(self, image: np.ndarray) -> np.ndarray:
+        scale = PREVIEW_MAX / max(image.shape[:2])
+        if scale >= 1:
+            return image
+        return cv2.resize(image, (int(image.shape[1] * scale), int(image.shape[0] * scale)),
+                          interpolation=cv2.INTER_AREA)
+
+    def _target(self, route: str, prefix: str) -> tuple[Album | None, str]:
+        """Routes carry the album and then the scan: /api/thing/<album>/<name>."""
+        rest = route[len(prefix):]
+        album_name, _, name = rest.partition("/")
+        return self.library.album(album_name), name
 
     def _post(self) -> None:
         route = unquote(urlparse(self.path).path)
 
         if route.startswith("/api/detect/"):
-            self._json({"boxes": self.album.detect(route[len("/api/detect/"):])})
+            album, name = self._target(route, "/api/detect/")
+            if album is None:
+                self._json({"error": "no such album"}, 404)
+                return
+            self._json({"boxes": album.detect(name)})
             return
 
         if route == "/api/mode":
             payload = json.loads(self._body() or b"{}")
-            self.album.set_mode(payload.get("mode", MOUNTED))
+            album = self.library.album(payload.get("album", ""))
+            if album is None:
+                self._json({"error": "no such album"}, 404)
+                return
+            album.set_mode(payload.get("mode", MOUNTED))
             redo = []
             if payload.get("redetect"):
-                for path in self.album.files():
+                for path in album.files():
                     # Anything already exported has been looked at, so leave it be.
-                    if not self.album.exports_of(path.name):
-                        self.album.detect(path.name)
+                    if not album.exports_of(path.name):
+                        album.detect(path.name)
                         redo.append(path.name)
-            self._json({"mode": self.album.mode, "redetected": redo})
+            self._json({"mode": album.mode, "redetected": redo})
             return
 
         if route.startswith("/api/boxes/"):
-            name = route[len("/api/boxes/"):]
+            album, name = self._target(route, "/api/boxes/")
+            if album is None:
+                self._json({"error": "no such album"}, 404)
+                return
             payload = json.loads(self._body() or b"{}")
-            self.album.set_boxes(name, payload.get("boxes", []))
+            album.set_boxes(name, payload.get("boxes", []))
             self._json({"saved": True})
             return
 
         if route.startswith("/api/export/"):
-            name = route[len("/api/export/"):]
-            self._json({"written": self.album.export(name)})
+            album, name = self._target(route, "/api/export/")
+            if album is None:
+                self._json({"error": "no such album"}, 404)
+                return
+            self._json({"written": album.export(name)})
             return
 
         if route == "/api/export-all":
+            payload = json.loads(self._body() or b"{}")
+            only = payload.get("album")
             written = []
-            for path in self.album.files():
-                written += self.album.export(path.name)
+            for name, album in self.library.all():
+                if only and name != only:
+                    continue
+                for path in album.files():
+                    written += album.export(path.name)
             self._json({"written": written})
             return
 
@@ -503,6 +573,10 @@ main { display:flex; height:calc(100vh - 53px); }
 .row:hover { background:var(--panel2); } .row.on { background:var(--panel2); border-left:3px solid var(--accent); }
 .row .n { font-weight:600; word-break:break-all; } .row .s { color:var(--dim); }
 .row .s.done { color:var(--ok); }
+.album-head { position:sticky; top:0; background:var(--panel2); border-bottom:1px solid var(--line);
+              padding:7px 14px; font-size:11.5px; font-weight:700; letter-spacing:.04em;
+              text-transform:uppercase; color:var(--dim); display:flex; gap:8px; align-items:center; }
+.album-head .count { font-weight:500; text-transform:none; letter-spacing:0; }
 .work { flex:1; display:flex; flex-direction:column; overflow:hidden; }
 .tools { display:flex; align-items:center; gap:9px; padding:10px 16px; border-bottom:1px solid var(--line); }
 .canvas { flex:1; display:grid; place-items:center; overflow:auto; padding:16px; }
@@ -543,13 +617,15 @@ select { font:inherit; background:var(--panel2); color:var(--ink); border:1px so
     </select>
   </label>
   <button class="small" id="rescan">Re-detect this scan</button>
-  <button class="primary" id="exportAll">Export all</button>
+  <button class="small" id="exportAlbum">Export this album</button>
+  <button class="primary" id="exportAll">Export everything</button>
 </header>
 
 <main>
   <div class="list" id="list"></div>
   <div class="work">
     <div class="tools">
+      <span id="album" class="path"></span>
       <span id="title" style="font-weight:650"></span>
       <span class="path" id="count"></span>
       <span class="grow"></span>
@@ -579,7 +655,11 @@ select { font:inherit; background:var(--panel2); color:var(--ink); border:1px so
 <div class="toast" id="toast"></div>
 <script>
 const el = (id) => document.getElementById(id);
-let scans = [], current = null, boxes = [], selected = 0, size = { width: 0, height: 0 };
+let albums = [], scans = [], current = null, boxes = [], selected = 0;
+let size = { width: 0, height: 0 };
+const key = (s) => s.album + '/' + s.name;
+const at = (k) => scans.find((s) => key(s) === k);
+const url = (what, s) => '/api/' + what + '/' + encodeURIComponent(s.album) + '/' + encodeURIComponent(s.name);
 
 function toast(msg, kind='') {
   const t = el('toast'); t.textContent = msg; t.className = 'toast show ' + kind;
@@ -593,38 +673,58 @@ const api = async (p, o={}) => {
 
 async function refresh(keep=true) {
   const data = await api('/api/scans');
-  scans = data.scans;
-  el('paths').textContent = data.src + '  \u2192  ' + data.out;
-  if (data.mode && el('mode').value !== data.mode) el('mode').value = data.mode;
+  albums = data.albums;
+  scans = albums.flatMap((a) => a.scans.map((s) => ({ ...s, album: a.album })));
+  el('paths').textContent = data.root + '  \u2192  ' + data.out
+    + (data.ignored.length ? '   (ignoring ' + data.ignored.join(', ') + ')' : '');
+
   const list = el('list'); list.innerHTML = '';
-  for (const s of scans) {
-    const row = document.createElement('div');
-    row.className = 'row' + (s.name === current ? ' on' : '');
-    row.innerHTML = `<div class="n">${s.name}</div>
-      <div class="s ${s.exported.length ? 'done' : ''}">${s.boxes.length} found${
-        s.exported.length ? ` \u00b7 ${s.exported.length} exported` : ''}</div>`;
-    row.onclick = () => open(s.name);
-    list.append(row);
+  for (const a of albums) {
+    const head = document.createElement('div');
+    head.className = 'album-head';
+    const done = a.scans.filter((s) => s.exported.length).length;
+    head.innerHTML = `${a.album}<span class="grow"></span>
+      <span class="count">${done}/${a.scans.length}</span>`;
+    list.append(head);
+    for (const s of a.scans) {
+      const full = { ...s, album: a.album };
+      const row = document.createElement('div');
+      row.className = 'row' + (key(full) === current ? ' on' : '');
+      row.innerHTML = `<div class="n">${s.name}</div>
+        <div class="s ${s.exported.length ? 'done' : ''}">${s.boxes.length} found${
+          s.exported.length ? ` \u00b7 ${s.exported.length} exported` : ''}</div>`;
+      row.onclick = () => open(key(full));
+      list.append(row);
+    }
   }
-  if (!keep || !scans.some(s => s.name === current)) {
-    if (scans.length) open(scans[0].name);
+
+  const here = current && at(current);
+  const album = here && albums.find((a) => a.album === here.album);
+  if (album && el('mode').value !== album.mode) el('mode').value = album.mode;
+
+  if (!keep || !here) {
+    if (scans.length) open(key(scans[0]));
   }
 }
 
-async function open(name) {
-  current = name; selected = 0;
-  const s = scans.find(x => x.name === name);
-  boxes = JSON.parse(JSON.stringify(s ? s.boxes : []));
-  el('title').textContent = name;
-  size = await api('/api/size/' + encodeURIComponent(name));
+async function open(k) {
+  current = k; selected = 0;
+  const s = at(k);
+  if (!s) return;
+  boxes = JSON.parse(JSON.stringify(s.boxes || []));
+  el('title').textContent = s.name;
+  el('album').textContent = s.album;
+  const album = albums.find((a) => a.album === s.album);
+  if (album) el('mode').value = album.mode;
+  size = await api(url('size', s));
   await new Promise(r => { el('img').onload = r; el('img').onerror = r;
-                           el('img').src = '/api/preview/' + encodeURIComponent(name) + '?t=' + Date.now(); });
+                           el('img').src = url('preview', s) + '?t=' + Date.now(); });
   draw(); showThumbs(s); refreshListMarks();
 }
 
 function refreshListMarks() {
-  [...el('list').children].forEach((row, i) =>
-    row.classList.toggle('on', scans[i] && scans[i].name === current));
+  const rows = [...el('list').querySelectorAll('.row')];
+  rows.forEach((row, i) => row.classList.toggle('on', scans[i] && key(scans[i]) === current));
 }
 
 function showThumbs(s) {
@@ -698,10 +798,10 @@ function dragBox(e, bi) {
 }
 
 async function save() {
-  if (!current) return;
-  await api('/api/boxes/' + encodeURIComponent(current), {
-    method: 'POST', body: JSON.stringify({ boxes }) });
-  const s = scans.find(x => x.name === current); if (s) s.boxes = JSON.parse(JSON.stringify(boxes));
+  const s = current && at(current);
+  if (!s) return;
+  await api(url('boxes', s), { method: 'POST', body: JSON.stringify({ boxes }) });
+  s.boxes = JSON.parse(JSON.stringify(boxes));
 }
 
 el('addBox').onclick = () => {
@@ -741,38 +841,52 @@ el('turnL').onclick = () => turn(-90);
 el('turnR').onclick = () => turn(90);
 
 el('mode').onchange = async () => {
+  const s = current && at(current);
+  if (!s) return;
   const r = await api('/api/mode', { method: 'POST',
-    body: JSON.stringify({ mode: el('mode').value, redetect: true }) });
-  toast(`Re-detected ${r.redetected.length} scan(s)`, 'ok');
+    body: JSON.stringify({ album: s.album, mode: el('mode').value, redetect: true }) });
+  toast(`${s.album}: re-detected ${r.redetected.length} scan(s)`, 'ok');
   await refresh();
   if (current) await open(current);
 };
 
 el('rescan').onclick = async () => {
-  if (!current) return;
-  const r = await api('/api/detect/' + encodeURIComponent(current), { method: 'POST' });
+  const s = current && at(current);
+  if (!s) return;
+  const r = await api(url('detect', s), { method: 'POST' });
   boxes = r.boxes; selected = 0; draw();
   toast(`${boxes.length} found`, 'ok');
 };
 el('exportOne').onclick = async () => {
-  if (!current) return;
+  const s = current && at(current);
+  if (!s) return;
   await save();
-  const r = await api('/api/export/' + encodeURIComponent(current), { method: 'POST' });
+  const r = await api(url('export', s), { method: 'POST' });
   toast(`Wrote ${r.written.length}`, 'ok');
-  await refresh(); showThumbs(scans.find(x => x.name === current));
+  await refresh();
+  if (current) showThumbs(at(current));
+};
+el('exportAlbum').onclick = async () => {
+  const s = current && at(current);
+  if (!s) return;
+  toast(`Exporting ${s.album}\u2026`);
+  const r = await api('/api/export-all', { method: 'POST',
+    body: JSON.stringify({ album: s.album }) });
+  toast(`Wrote ${r.written.length} photos from ${s.album}`, 'ok');
+  await refresh();
 };
 el('exportAll').onclick = async () => {
-  toast('Exporting every scan\u2026');
-  const r = await api('/api/export-all', { method: 'POST' });
+  toast('Exporting every album\u2026');
+  const r = await api('/api/export-all', { method: 'POST', body: JSON.stringify({}) });
   toast(`Wrote ${r.written.length} photos`, 'ok');
   await refresh();
 };
 
 addEventListener('keydown', (e) => {
   if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-    const i = scans.findIndex(s => s.name === current);
+    const i = scans.findIndex(s => key(s) === current);
     const next = scans[i + (e.key === 'ArrowDown' ? 1 : -1)];
-    if (next) { e.preventDefault(); open(next.name); }
+    if (next) { e.preventDefault(); open(key(next)); }
   }
   if (e.key === 'Tab' && boxes.length) { e.preventDefault(); selected = (selected+1) % boxes.length; draw(); }
 });
@@ -787,24 +901,28 @@ setInterval(() => refresh(true), 5000);
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--src", type=Path, required=True, help="folder of album scans")
+    parser.add_argument("--root", type=Path, required=True,
+                        help="folder holding one subfolder per album")
     parser.add_argument("--out", type=Path, default=None,
                         help="where the cropped photos go (default: the restore project's raw-input)")
+    parser.add_argument("--ignore", default="ignore",
+                        help="comma-separated album folders to leave alone")
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
 
-    src = args.src.expanduser().resolve()
-    if not src.is_dir():
-        print(f"no such folder: {src}")
+    root = args.root.expanduser().resolve()
+    if not root.is_dir():
+        print(f"no such folder: {root}")
         return 1
     project = Path(__file__).resolve().parent.parent
     # Straight into the restore project, so a crop is ready to restore the
     # moment it is exported and nothing has to be copied by hand.
     out = (args.out or project / "raw-input").resolve()
-    state_dir = (project / "cropped-output" / src.name).resolve()
+    state_root = (project / "cropped-output").resolve()
+    ignore = {part.strip() for part in args.ignore.split(",") if part.strip()}
 
-    Handler.album = Album(src, out, state_dir)
+    Handler.library = Library(root, out, state_root, ignore)
     try:
         server = Server(("127.0.0.1", args.port), Handler)
     except OSError as exc:
@@ -812,10 +930,13 @@ def main() -> int:
         return 1
 
     url = f"http://127.0.0.1:{args.port}/"
+    found = Handler.library.names()
     print(f"Album auto-cropper on {url}")
-    print(f"  scans   {src}  (re-read while you keep scanning)")
+    print(f"  albums  {root}  ({len(found)}: {', '.join(found) or 'none yet'})")
+    print(f"  ignored {', '.join(sorted(ignore)) or 'nothing'}")
     print(f"  crops   {out}")
-    print(f"  boxes   {state_dir / STATE_NAME}")
+    print(f"  boxes   {state_root}")
+    print("New folders and new scans are picked up while this runs.")
     print("Ctrl+C to stop")
     if not args.no_browser:
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()

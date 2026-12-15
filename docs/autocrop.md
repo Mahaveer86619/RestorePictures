@@ -6,7 +6,7 @@ adjust them, and writes the straightened crops somewhere else. It never writes
 to the scan folder.
 
 ```
-python tools/autocrop.py --src "C:/Users/pmaha/Pictures/Scans/mona-chitta-wedding"
+python tools/autocrop.py --root "C:/Users/pmaha/Pictures/Scans"
 ```
 
 Opens on <http://127.0.0.1:8766>. Crops land straight in the restore project's
@@ -19,8 +19,18 @@ photographs and nothing else. They are saved on every drag; exporting is a
 separate step you press, and it is safe to press again after more scanning,
 since each scan's previous crops are replaced rather than duplicated.
 
-The folder is re-read every few seconds, so you can keep scanning into it with
-the tool open and new pages appear in the list on their own.
+Every subfolder under the root is an album, listed with its own heading and its
+own album type. `--ignore` takes a comma-separated list of folder names to leave
+alone and defaults to `ignore`, which is the place to put scans you have
+finished with or never want.
+
+Both the folders and their contents are re-read every few seconds, so a new
+album folder and new pages inside one both appear on their own while you keep
+scanning.
+
+Albums are keyed by folder name. Renaming an album folder therefore looks like a
+new, empty album: move `cropped-output/<old name>` to `cropped-output/<new name>`
+to carry the adjusted boxes across.
 
 ## Album type
 
