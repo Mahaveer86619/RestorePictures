@@ -53,7 +53,7 @@
     <div class="sec-head">
       <h2>Photographs to restore</h2>
       <span class="card-sub" id="readyNote"></span>
-      <span style="margin-left:auto"><button class="primary" id="restoreAll">Restore all</button></span>
+      <span style="margin-left:auto; display:flex; gap:8px"><button class="small" id="downloadAll">Download all</button><button class="primary" id="restoreAll">Restore all</button></span>
     </div>
   </section>
 
@@ -115,6 +115,35 @@
       <button class="small" id="turnRight">Turn right &#8635;</button>
       <button class="small" id="quadFull">Whole scan</button>
     </span>
+  </footer>
+</div>
+
+<!-- before / after -->
+<div class="editor" id="viewer" hidden>
+  <header>
+    <span class="title" id="vwTitle"></span>
+    <span class="card-sub" id="vwSize"></span>
+    <div class="sep"></div>
+    <label class="ctl">Wipe <input type="range" id="wipe" min="0" max="100" value="50"></label>
+    <button class="small" id="vwBefore">Hold to see before</button>
+    <span style="margin-left:auto; display:flex; gap:8px">
+      <button class="small" id="vwEdit">Crop &amp; mark</button>
+      <button class="small" id="vwDownload">Download</button>
+      <button id="vwClose">Close</button>
+    </span>
+  </header>
+  <div class="canvas-wrap">
+    <div class="compare" id="compare">
+      <img id="vwAfter" alt="">
+      <div class="before-pane" id="beforePane"><img id="vwBeforeImg" alt=""></div>
+      <div class="wipe-line" id="wipeLine"></div>
+      <span class="tag left">before</span>
+      <span class="tag right">after</span>
+    </div>
+  </div>
+  <footer>
+    <span>Drag the <b>Wipe</b> slider, or hold the button, to compare.</span>
+    <span style="margin-left:auto"><kbd>Esc</kbd> close</span>
   </footer>
 </div>
 

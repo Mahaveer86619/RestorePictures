@@ -71,7 +71,7 @@ function badgeFor(item) {
     if (job.state === 'failed') return ['failed', 'failed'];
     if (job.state === 'cancelled') return ['ready', 'cancelled'];
   }
-  if (item.hasFinal) return ['done', 'restored'];
+  if (item.hasFinal) return item.stale ? ['stale', 'out of date'] : ['done', 'restored'];
   return ['ready', 'ready'];
 }
 
@@ -122,10 +122,13 @@ function render() {
   for (const item of items) {
     const [cls, text] = badgeFor(item);
     const card = document.createElement('div');
-    card.className = 'card' + (cls === 'running' || cls === 'queued' ? ' busy' : cls === 'done' ? ' done' : cls === 'failed' ? ' failed' : '');
+    card.className = 'card' + (cls === 'running' || cls === 'queued' ? ' busy' : cls === 'done' ? ' done' : cls === 'failed' ? ' failed' : cls === 'stale' ? ' stale' : '');
 
-    const src = item.hasFinal ? `/api/final/${item.name}` : `/api/source/${item.name}`;
-    const dims = item.crop ? `${item.crop.width} × ${item.crop.height} cropped` : 'full scan';
+    const src = item.hasFinal ? `/api/final/${item.name}` : `/api/straight/${item.name}`;
+    const size = item.cropSize;
+    const dims = item.crop
+      ? `${size ? `${size[0]} × ${size[1]}` : 'corners set'}${item.crop.rotate ? `, turned ${item.crop.rotate}°` : ''}`
+      : 'whole scan';
     const err = item.job?.error ? `<div class="card-sub" style="color:var(--bad)">${item.job.error}</div>` : '';
 
     card.innerHTML = `
@@ -145,8 +148,13 @@ function render() {
       </div>`;
 
     const actions = card.querySelector('.card-actions');
-    const open = item.hasFinal ? 'Redo' : 'Crop & mark';
-    actions.append(button(open, 'small', () => openEditor(item.name)));
+    if (item.hasFinal) {
+      // Judging the result is the point of the page, so make it the first action.
+      actions.append(button('Compare', 'small primary', () => openViewer(item.name)));
+      card.querySelector('.thumb').style.cursor = 'zoom-in';
+      card.querySelector('.thumb').onclick = () => openViewer(item.name);
+    }
+    actions.append(button(item.hasFinal ? 'Crop & mark' : 'Crop & mark', 'small', () => openEditor(item.name)));
 
     if (item.job && (item.job.state === 'queued' || item.job.state === 'running')) {
       actions.append(button('Cancel', 'small danger', async () => {
@@ -211,10 +219,10 @@ function renderQueue() {
     ? `${job.name} — ${job.stage}${job.seconds ? ` (${job.seconds}s)` : ''}`
     : active ? 'starting…' : 'Queue idle. Add more scans any time.';
 
-  const ready = state.items.filter((i) => !i.hasFinal && !(i.job && ['queued', 'running'].includes(i.job.state)));
+  const ready = state.items.filter((i) => (!i.hasFinal || i.stale) && !(i.job && ['queued', 'running'].includes(i.job.state)));
   el('restoreAll').disabled = ready.length === 0;
   el('readyNote').textContent = ready.length
-    ? `${ready.length} scan${ready.length === 1 ? '' : 's'} not yet restored`
+    ? `\ photo\ waiting`
     : 'Everything is restored.';
 }
 
@@ -254,6 +262,19 @@ el('restoreAll').onclick = async () => {
 };
 el('clearDone').onclick = async () => { await api('/api/clear-finished', { method: 'POST' }); refresh(); };
 
+el('downloadAll').onclick = () => {
+  const done = state.items.filter((i) => i.hasFinal);
+  if (!done.length) { toast('Nothing restored yet'); return; }
+  // Browsers throttle a burst of downloads, so space them out.
+  done.forEach((item, i) => setTimeout(() => {
+    const a = document.createElement('a');
+    a.href = `/api/final/${item.name}`;
+    a.download = `${item.name}.jpg`;
+    a.click();
+  }, i * 400));
+  toast(`Downloading ${done.length} photo${done.length === 1 ? '' : 's'}`);
+};
+
 async function checkGpu() {
   try {
     const h = await api('/api/health');
@@ -266,6 +287,62 @@ async function checkGpu() {
     el('gpuText').textContent = 'AI status unknown';
   }
 }
+
+/* ---------- before / after ---------- */
+
+let viewing = null;
+
+async function openViewer(name) {
+  const item = state.items.find((i) => i.name === name);
+  if (!item || !item.hasFinal) return;
+  viewing = name;
+
+  el('vwTitle').textContent = name;
+  const size = item.cropSize;
+  el('vwSize').textContent = size ? `${size[0]} × ${size[1]}` : '';
+  el('viewer').hidden = false;
+
+  // The "before" is the straightened crop, so the two line up pixel for pixel.
+  await Promise.all([
+    new Promise((r) => { el('vwAfter').onload = r; el('vwAfter').src = `/api/final/${name}?t=${Date.now()}`; }),
+    new Promise((r) => { el('vwBeforeImg').onload = r; el('vwBeforeImg').src = `/api/straight/${name}?t=${Date.now()}`; }),
+  ]);
+  sizeBeforePane();
+  setWipe(50);
+}
+
+function sizeBeforePane() {
+  const r = el('vwAfter').getBoundingClientRect();
+  const img = el('vwBeforeImg');
+  img.style.width = `${r.width}px`;
+  img.style.height = `${r.height}px`;
+}
+
+function setWipe(percent) {
+  el('wipe').value = percent;
+  el('beforePane').style.width = `${percent}%`;
+  el('wipeLine').style.left = `${percent}%`;
+}
+
+el('wipe').oninput = (e) => setWipe(+e.target.value);
+el('vwClose').onclick = () => { el('viewer').hidden = true; viewing = null; };
+el('vwEdit').onclick = () => { el('viewer').hidden = true; openEditor(viewing); };
+el('vwDownload').onclick = () => {
+  const a = document.createElement('a');
+  a.href = `/api/final/${viewing}`;
+  a.download = `${viewing}.jpg`;
+  a.click();
+};
+
+let heldWipe = 50;
+const holdBefore = (down) => {
+  if (down) { heldWipe = +el('wipe').value; setWipe(100); }
+  else setWipe(heldWipe);
+};
+el('vwBefore').addEventListener('pointerdown', () => holdBefore(true));
+for (const ev of ['pointerup', 'pointerleave']) el('vwBefore').addEventListener(ev, () => holdBefore(false));
+
+addEventListener('resize', () => { if (viewing) sizeBeforePane(); });
 
 /* ---------- editor ---------- */
 
@@ -578,6 +655,7 @@ el('edSave').onclick = async () => {
 };
 
 addEventListener('keydown', (e) => {
+  if (!el('viewer').hidden && e.key === 'Escape') { el('vwClose').click(); return; }
   if (el('editor').hidden) return;
   if (e.key === 'Escape') { closeEditor(); refresh(); return; }
   if (e.ctrlKey && e.key === 'z') { e.preventDefault(); el('undo').click(); return; }

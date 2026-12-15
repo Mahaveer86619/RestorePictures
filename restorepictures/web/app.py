@@ -167,14 +167,28 @@ class Handler(BaseHTTPRequestHandler):
         for item in self.store.snapshot():
             box = cropping.load(self.store.mask_dir, item.name)
             final = self.final_dir / f"{item.name}.{self.options.fmt}"
+            mask = self.store.mask_dir / f"{item.name}_mask.png"
+            protect = self.store.mask_dir / f"{item.name}_protect.png"
+            crop_file = cropping.path_for(self.store.mask_dir, item.name)
+
+            # A result produced before the corners or marks were last changed no
+            # longer matches them, and calling it "restored" would be a lie.
+            stale = False
+            if final.exists():
+                made = final.stat().st_mtime
+                stale = any(
+                    p.exists() and p.stat().st_mtime > made + 1
+                    for p in (mask, protect, crop_file)
+                )
+
             items.append({
                 **item.as_dict(),
                 "crop": box.as_dict() if box else None,
-
                 "cropSize": list(box.size()) if box else None,
-                "hasMask": (self.store.mask_dir / f"{item.name}_mask.png").exists(),
-                "hasProtect": (self.store.mask_dir / f"{item.name}_protect.png").exists(),
+                "hasMask": mask.exists(),
+                "hasProtect": protect.exists(),
                 "hasFinal": final.exists(),
+                "stale": stale,
                 "job": by_name.get(item.name),
             })
         items.sort(key=lambda i: (i["created"], i["name"]))
@@ -366,9 +380,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _submit_all(self) -> None:
         queued = 0
+        fresh = {i["name"] for i in self._state()["items"] if i["hasFinal"] and not i["stale"]}
         for item in self.store.snapshot():
-            final = self.final_dir / f"{item.name}.{self.options.fmt}"
-            if final.exists():
+            if item.name in fresh:
                 continue
             path = self.store.path_of(item.name)
             if path is None:
