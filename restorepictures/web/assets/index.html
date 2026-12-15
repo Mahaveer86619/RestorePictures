@@ -10,141 +10,96 @@
 
 <header class="bar">
   <span class="brand">RestorePictures</span>
-  <nav class="steps">
-    <span class="step" id="step1"><span class="n">1</span> Add scans</span>
-    <span class="step" id="step2"><span class="n">2</span> Crop &amp; mark</span>
-    <span class="step" id="step3"><span class="n">3</span> Restore</span>
-    <span class="step" id="step4"><span class="n">4</span> Collect</span>
-  </nav>
-  <span class="gpu"><span class="dot" id="gpuDot"></span><span id="gpuText">checking GPU…</span></span>
+  <span class="gpu"><span class="dot" id="gpuDot"></span><span id="gpuText">checking…</span></span>
 </header>
 
 <main>
+  <!-- 1. upload -->
   <div id="drop" class="drop">
-    <h2>Drop your scans here</h2>
-    <p>Or <button class="small" id="pick">choose files</button> &mdash; PNG, TIFF, JPEG or PDF. Add as many as you like.</p>
-    <p style="font-size:12.5px">You can keep adding scans while others are being restored.</p>
+    <h2>Drop scans here</h2>
+    <p>or <button class="small" id="pick">choose files</button> &mdash; one or many, any time</p>
   </div>
 
-  <section class="queue" id="queue" hidden>
-    <div class="queue-top">
-      <span class="queue-title">Restoring</span>
-      <span class="pill run" id="qRun">0 running</span>
-      <span class="pill" id="qWait">0 waiting</span>
-      <span class="pill ok" id="qDone">0 done</span>
-      <span class="pill bad" id="qFail" hidden>0 failed</span>
-      <span style="margin-left:auto; display:flex; gap:8px">
-        <button class="small" id="clearDone">Clear finished</button>
-      </span>
-    </div>
-    <div class="bar-track"><div class="bar-fill" id="qBar" style="width:0%"></div></div>
+  <!-- 2. the work -->
+  <div class="toolbar" id="toolbar" hidden>
+    <span id="summary" class="card-sub"></span>
+    <span class="grow"></span>
+    <button class="small" id="downloadAll">Download all</button>
+    <button class="primary" id="restoreAll">Restore all</button>
+  </div>
+
+  <div class="progress" id="progress" hidden>
+    <div class="bar-track"><div class="bar-fill" id="qBar"></div></div>
     <div class="queue-now" id="qNow"></div>
-  </section>
-
-  <section id="library" hidden>
-    <div class="sec-head">
-      <h2>Your scans</h2>
-      <span class="card-sub">Each scan can hold more than one photograph &mdash; add one per picture, then crop.</span>
-    </div>
-    <div class="scans" id="scans"></div>
-  </section>
-
-  <section id="photosSec" hidden>
-    <div class="sec-head">
-      <h2>Photographs to restore</h2>
-      <span class="card-sub" id="readyNote"></span>
-      <span style="margin-left:auto; display:flex; gap:8px"><button class="small" id="downloadAll">Download all</button><button class="primary" id="restoreAll">Restore all</button></span>
-    </div>
-  </section>
+  </div>
 
   <div class="grid" id="grid"></div>
-  <div class="empty" id="empty" hidden>
-    <p>No scans yet. Drop a batch above to begin.</p>
-  </div>
+  <div class="empty" id="empty" hidden>Nothing yet. Drop your scans above.</div>
 </main>
 
-<!-- editor -->
+<!-- crop & mark -->
 <div class="editor" id="editor" hidden>
   <header>
     <span class="title" id="edTitle"></span>
-    <div class="sep"></div>
     <div class="tool-group">
-      <button id="tCrop">Set corners</button>
-      <button id="tDamage" class="on">Mark damage</button>
-      <button id="tKeep">Mark keep</button>
+      <button id="tCrop">Corners</button>
+      <button id="tDamage" class="on">Damage</button>
+      <button id="tKeep">Keep</button>
       <button id="tErase">Erase</button>
     </div>
-    <div class="sep"></div>
-    <label class="ctl">Brush <input type="range" id="brush" min="6" max="320" value="70"><span id="brushV">70</span></label>
-    <label class="ctl">Overlay <input type="range" id="alpha" min="0" max="100" value="50"></label>
-    <div class="sep"></div>
+    <label class="ctl">Brush <input type="range" id="brush" min="6" max="320" value="70"></label>
     <button class="small" id="undo">Undo</button>
-    <button class="small" id="resetAuto">Reset to auto</button>
-    <button class="small" id="clearCrop" hidden>Clear crop</button>
-    <span style="margin-left:auto; display:flex; gap:8px">
-      <button id="edClose">Close</button>
-      <button class="primary" id="edSave">Save &amp; restore</button>
-    </span>
+    <button class="small" id="resetAuto">Auto marks</button>
+    <span class="grow"></span>
+    <button id="edClose">Cancel</button>
+    <button class="primary" id="edSave">Save &amp; restore</button>
   </header>
 
   <div class="canvas-wrap">
     <div class="stage paint" id="stage">
       <img id="edImg" alt="">
       <canvas id="edCanvas"></canvas>
-      <svg id="quad" viewBox="0 0 100 100" preserveAspectRatio="none">
-        <polygon id="quadFill"></polygon>
-      </svg>
+      <svg id="quad" viewBox="0 0 100 100" preserveAspectRatio="none"><polygon id="quadFill"></polygon></svg>
       <div id="handles"></div>
     </div>
   </div>
 
   <footer id="footPaint">
-    <span><span class="swatch" style="background:#ff4040"></span><b>Damage</b> is replaced by the AI</span>
-    <span><span class="swatch" style="background:#46c87c"></span><b>Keep</b> is never touched &mdash; faces, people, anything intact</span>
-    <span style="margin-left:auto">
-      <kbd>C</kbd> corners &middot; <kbd>B</kbd> damage &middot; <kbd>K</kbd> keep &middot; <kbd>E</kbd> erase &middot;
-      <kbd>[</kbd><kbd>]</kbd> size &middot; <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo &middot; <kbd>Esc</kbd> close
-    </span>
+    <span><span class="swatch" style="background:#ff4040"></span>Damage &mdash; the AI replaces it</span>
+    <span><span class="swatch" style="background:#46c87c"></span>Keep &mdash; never touched</span>
+    <span class="grow"></span>
+    <span><kbd>C</kbd> <kbd>B</kbd> <kbd>K</kbd> <kbd>E</kbd> tools &middot; <kbd>[</kbd><kbd>]</kbd> brush &middot; <kbd>Esc</kbd> close</span>
   </footer>
   <footer id="footCrop" hidden>
-    <span><b>Drag the four circles onto the corners of the photograph.</b></span>
-    <span>Tilt is fine &mdash; it is straightened for you, so the result is a true rectangle.</span>
-    <span id="quadSize" style="color:var(--accent)"></span>
-    <span style="margin-left:auto; display:flex; gap:8px">
-      <button class="small" id="turnLeft">&#8634; Turn left</button>
-      <button class="small" id="turnRight">Turn right &#8635;</button>
-      <button class="small" id="quadFull">Whole scan</button>
-    </span>
+    <span><b>Drag the four circles to the photo's corners.</b> Tilt is straightened for you.</span>
+    <span id="quadSize"></span>
+    <span class="grow"></span>
+    <button class="small" id="turnLeft">&#8634;</button>
+    <button class="small" id="turnRight">&#8635;</button>
+    <button class="small" id="quadFull">Whole scan</button>
   </footer>
 </div>
 
-<!-- before / after -->
+<!-- compare -->
 <div class="editor" id="viewer" hidden>
   <header>
     <span class="title" id="vwTitle"></span>
     <span class="card-sub" id="vwSize"></span>
-    <div class="sep"></div>
-    <label class="ctl">Wipe <input type="range" id="wipe" min="0" max="100" value="50"></label>
-    <button class="small" id="vwBefore">Hold to see before</button>
-    <span style="margin-left:auto; display:flex; gap:8px">
-      <button class="small" id="vwEdit">Crop &amp; mark</button>
-      <button class="small" id="vwDownload">Download</button>
-      <button id="vwClose">Close</button>
-    </span>
+    <span class="grow"></span>
+    <button class="small" id="vwEdit">Crop &amp; mark</button>
+    <button class="small" id="vwDownload">Download</button>
+    <button id="vwClose">Close</button>
   </header>
   <div class="canvas-wrap">
     <div class="compare" id="compare">
       <img id="vwAfter" alt="">
-      <div class="before-pane" id="beforePane"><img id="vwBeforeImg" alt=""></div>
+      <img id="vwBeforeImg" class="overlay" alt="">
       <div class="wipe-line" id="wipeLine"></div>
       <span class="tag left">before</span>
       <span class="tag right">after</span>
     </div>
   </div>
-  <footer>
-    <span>Drag the <b>Wipe</b> slider, or hold the button, to compare.</span>
-    <span style="margin-left:auto"><kbd>Esc</kbd> close</span>
-  </footer>
+  <footer><span class="grow"></span><span>Drag across the picture to compare &middot; <kbd>Esc</kbd> close</span><span class="grow"></span></footer>
 </div>
 
 <div class="toast" id="toast"></div>
