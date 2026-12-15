@@ -13,9 +13,9 @@ from . import io
 from .handoff import Bundle
 
 TIMEOUT = 300
+MODEL = "gemini-2.5-flash-image"
 GEMINI_URL = (
-    "https://generativelanguage.googleapis.com/v1beta/models/"
-    "gemini-2.5-flash-image:generateContent"
+    f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
 )
 
 
@@ -48,6 +48,24 @@ def available(settings: dict) -> list[Provider]:
             note="Automatic" if gemini_key else "Needs gemini_api_key in local.json",
         ),
     ]
+
+
+def _explain(exc: urllib.error.HTTPError) -> str:
+    """Turn Google's page of JSON into one line the user can act on."""
+    try:
+        detail = json.loads(exc.read()).get("error", {}).get("message", "")
+    except (ValueError, OSError):
+        detail = ""
+
+    if exc.code == 429:
+        return ("Gemini is out of quota for now. The free tier allows only a few images "
+                "a day; wait for it to reset, or add billing in Google AI Studio.")
+    if exc.code in (400, 401, 403) and "API key" in detail:
+        return "Gemini rejected the API key. Check gemini_api_key in local.json."
+    if exc.code == 404:
+        return f"Gemini has no model called {MODEL}. The name may have changed."
+    short = detail.split(". ")[0][:200] or f"HTTP {exc.code}"
+    return f"Gemini refused it: {short}"
 
 
 def _image_part(image: np.ndarray) -> dict:
@@ -83,8 +101,7 @@ def send_to_gemini(bundle: Bundle, api_key: str) -> np.ndarray:
         with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
             body = json.loads(response.read())
     except urllib.error.HTTPError as exc:
-        detail = exc.read()[:400].decode("utf-8", "replace")
-        raise HandoffError(f"Gemini returned {exc.code}: {detail}") from exc
+        raise HandoffError(_explain(exc)) from exc
     except (urllib.error.URLError, OSError) as exc:
         raise HandoffError(f"cannot reach Gemini: {exc}") from exc
 

@@ -1,4 +1,6 @@
 const el = (id) => document.getElementById(id);
+const escape = (s) => String(s).replace(/[&<>"]/g, (c) =>
+  ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const COLOURS = { damage: [255, 64, 64], keep: [70, 200, 124] };
 
 let state = { items: [], queue: { counts: {}, jobs: [] } };
@@ -72,30 +74,48 @@ function stateOf(item) {
   return ['ready', 'not restored'];
 }
 
-async function sendToAi(item) {
+async function sendToAi(item, btn) {
   const gemini = (providers.find((p) => p.name === 'gemini') || {});
+  const label = btn ? btn.textContent : '';
+  const busy = (on, text) => {
+    if (!btn) return;
+    btn.disabled = on;
+    btn.textContent = on ? text : label;
+  };
+
   if (gemini.ready) {
-    toast(`Sending ${item.name} to Gemini…`);
+    busy(true, 'sending…');
+    toast(`${item.name}: Gemini is working on it. This takes about a minute.`);
     try {
       await api(`/api/handoff/${item.name}`, {
         method: 'POST', body: JSON.stringify({ provider: 'gemini' }),
       });
-      toast('Gemini finished it', 'ok');
-      refresh();
-    } catch (e) { toast(`Gemini: ${e.message}`, 'bad'); }
+      toast(`${item.name} finished by Gemini`, 'ok');
+      lastRender = '';
+      await refresh();
+    } catch (e) {
+      toast(`Gemini: ${e.message}`, 'bad');
+      busy(false);
+    }
     return;
   }
-  // No key yet: hand the user the bundle to run through any model themselves.
-  const res = await fetch(`/api/handoff/${item.name}`, {
-    method: 'POST', body: JSON.stringify({ provider: 'manual' }),
-  });
-  if (!res.ok) { toast('Could not build the bundle', 'bad'); return; }
-  const blob = await res.blob();
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = `${item.name}_for_ai.zip`;
-  a.click();
-  toast('Downloaded. Run it through Gemini, then Upload result.', 'ok');
+
+  // No key: hand the user the bundle to run through any model themselves.
+  busy(true, 'packing…');
+  try {
+    const res = await fetch(`/api/handoff/${item.name}`, {
+      method: 'POST', body: JSON.stringify({ provider: 'manual' }),
+    });
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || res.statusText);
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(await res.blob());
+    a.download = `${item.name}_for_ai.zip`;
+    a.click();
+    toast('Downloaded. Run it through Gemini, then use ↥ to bring it back.', 'ok');
+  } catch (e) {
+    toast(`Could not build the bundle: ${e.message}`, 'bad');
+  }
+  busy(false);
 }
 
 function uploadResult(item) {
@@ -131,15 +151,19 @@ function render() {
       : item.hasFinal ? `/api/final/${item.name}` : `/api/straight/${item.name}`;
     const size = item.cropSize;
     const sub = item.crop ? `${size ? `${size[0]} × ${size[1]}` : 'cropped'}` : 'whole scan';
-    const err = item.job?.error ? `<div class="card-sub" style="color:var(--bad)">${item.job.error}</div>` : '';
+    const err = item.job?.error
+      ? `<div class="card-sub bad">${escape(item.job.error)}</div>` : '';
+    // A skipped GPU stage is worth saying out loud, but the photo is still good.
+    const notes = (item.job?.notes || []).length
+      ? `<div class="card-sub warn">${escape(item.job.notes.join(' · '))}</div>` : '';
 
     card.innerHTML = `
-      <div class="thumb"><img loading="lazy" src="${src}?v=${item.hasFinal ? 'f' : 's'}" alt="">
+      <div class="thumb"><img loading="lazy" src="${src}?v=${item.stamp || 0}" alt="">
         <span class="badge ${cls}">${label}</span></div>
       <div class="card-body">
-        <div class="card-name">${item.name}</div>
+        <div class="card-name">${escape(item.name)}</div>
         <div class="card-sub">${sub}</div>
-        ${err}
+        ${err}${notes}
         <div class="card-actions"></div>
       </div>`;
 
@@ -152,8 +176,8 @@ function render() {
 
     if (item.hasFinal && !item.stale) {
       const gemini = providers.find((p) => p.name === 'gemini');
-      actions.append(button(gemini?.ready ? 'Send to AI' : 'For AI', 'small',
-        () => sendToAi(item)));
+      const send = button(gemini?.ready ? 'Send to AI' : 'For AI', 'small', () => sendToAi(item, send));
+      actions.append(send);
       actions.append(button('↥', 'small', () => uploadResult(item)));
     }
 
@@ -191,13 +215,23 @@ function render() {
   el('summary').textContent = `${items.length} photo${items.length === 1 ? '' : 's'} · ${done} restored`;
 }
 
+let lastRender = '';
+let offline = false;
+
 async function refresh() {
   try {
-    state = await api('/api/state');
-    render();
-  } catch (e) { toast(`Server unreachable: ${e.message}`, 'bad'); }
+    const next = await api('/api/state');
+    if (offline) { offline = false; toast('Back in touch with the server', 'ok'); }
+    state = next;
+    // Rebuilding the grid on every poll reloaded every thumbnail and made the
+    // page flicker, which read as the UI not working.
+    const shape = JSON.stringify(state);
+    if (shape !== lastRender) { lastRender = shape; render(); }
+  } catch (e) {
+    if (!offline) { offline = true; toast(`Server not responding: ${e.message}`, 'bad'); }
+  }
   clearTimeout(pollTimer);
-  pollTimer = setTimeout(refresh, state.queue?.busy ? 1200 : 4000);
+  pollTimer = setTimeout(refresh, offline ? 3000 : state.queue?.busy ? 1200 : 4000);
 }
 
 el('restoreAll').onclick = async () => {
@@ -221,7 +255,14 @@ async function checkGpu() {
   try {
     const h = await api('/api/health');
     el('gpuDot').className = 'dot ' + (h.reachable ? 'ok' : 'bad');
-    providers = h.providers || [];
+    const next = h.providers || [];
+    // The cards' buttons depend on this, and health arrives after the first
+    // render, so a change here has to force one.
+    if (JSON.stringify(next) !== JSON.stringify(providers)) {
+      providers = next;
+      lastRender = '';
+      if (state.items) render();
+    }
     const gemini = providers.find((p) => p.name === 'gemini');
     el('gpuText').textContent = (h.reachable ? 'Restore ready' : 'Restore offline')
       + (gemini?.ready ? ' · Gemini connected' : ' · Gemini not set up');

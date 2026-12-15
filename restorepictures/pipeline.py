@@ -23,13 +23,14 @@ class Result:
     note: str = ""
 
 
-def apply_steps(image: np.ndarray, options: Options) -> np.ndarray:
+def apply_steps(image: np.ndarray, options: Options, ignore: np.ndarray | None = None) -> np.ndarray:
+    """`ignore` is the damage: tone must be measured from the surviving picture."""
     if options.dust:
         image = tonal.remove_dust(image)
     if options.denoise:
         image = tonal.denoise(image)
     if options.fade:
-        image = tonal.correct_fade(image)
+        image = tonal.correct_fade(image, ignore=ignore)
     if options.contrast:
         image = tonal.local_contrast(image)
     if options.sharpen:
@@ -76,7 +77,7 @@ def process_file(path: Path, out_dir: Path, options: Options) -> Result:
                 result.region_coverage = float((hand > 0).sum()) / hand.size
 
             working = damage.repair_fine(photo, report) if options.repair else photo
-            working = apply_steps(working, options)
+            working = apply_steps(working, options, ignore=report.region)
 
             target = out_dir / f"{stem}.{options.fmt}"
             io.write(working, target, options.quality)

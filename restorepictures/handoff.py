@@ -72,15 +72,14 @@ def build(name: str, restored: np.ndarray, mask: np.ndarray | None = None,
           mask_dir: Path | None = None) -> Bundle:
     """Package a restored photograph with a visible map of what still needs inventing."""
     if mask is None:
-        report = damage.build_mask(restored)
-        mask = report.region
-        if mask_dir is not None:
-            hand = io.read(mask_dir / f"{name}_mask.png", flags=cv2.IMREAD_GRAYSCALE)
-            if hand is not None:
-                if hand.shape[:2] != restored.shape[:2]:
-                    hand = cv2.resize(hand, (restored.shape[1], restored.shape[0]),
-                                      interpolation=cv2.INTER_NEAREST)
-                mask = (hand > 127).astype(np.uint8) * 255
+        hand = (None if mask_dir is None
+                else io.read(mask_dir / f"{name}_mask.png", flags=cv2.IMREAD_GRAYSCALE))
+        mask = hand if hand is not None else damage.build_mask(restored).region
+
+    if mask.shape[:2] != restored.shape[:2]:
+        mask = cv2.resize(mask, (restored.shape[1], restored.shape[0]),
+                          interpolation=cv2.INTER_NEAREST)
+    mask = (mask > 127).astype(np.uint8) * 255
 
     faces = subject.find_faces(restored)
     face_note = (

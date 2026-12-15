@@ -31,6 +31,7 @@ class Job:
     state: str = QUEUED
     stage: str = "waiting"
     steps: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
     error: str | None = None
     final: str | None = None
     width: int = 0
@@ -64,10 +65,23 @@ class Queue:
         self._cancelled: set[str] = set()
         self._wake = threading.Event()
         self._stop = False
+        self._worker: threading.Thread | None = None
+        self._ensure_worker()
+
+    def _ensure_worker(self) -> None:
+        """Keep exactly one live worker, restarting it if it ever died.
+
+        The worker catches its own exceptions, but an interpreter-level failure
+        (a C extension aborting a thread) would otherwise leave the queue filling
+        up with jobs nothing will ever pick up.
+        """
+        if self._worker is not None and self._worker.is_alive():
+            return
         self._worker = threading.Thread(target=self._run, daemon=True, name="restore-worker")
         self._worker.start()
 
     def submit(self, name: str, source: Path) -> tuple[Job, bool]:
+        self._ensure_worker()
         with self._lock:
             existing = self._jobs.get(name)
             if existing and existing.state in OPEN_STATES:
@@ -148,15 +162,20 @@ class Queue:
                     Path(job.source), self.options, self.out_dir, self.final_dir, name=job.name
                 )
                 job.steps = list(result.steps)
+                job.notes = list(result.warnings)
 
                 with self._lock:
                     if job.name in self._cancelled:
                         job.state, job.stage = CANCELLED, "cancelled"
-                    elif result.warnings:
+                    elif result.final is None:
+                        # Only "no picture came out" is a failure. A skipped GPU
+                        # stage still leaves a usable photograph, and calling that
+                        # failed hid perfectly good results behind a red border.
                         job.state, job.stage = FAILED, "failed"
-                        job.error = "; ".join(result.warnings)
+                        job.error = "; ".join(result.warnings) or "nothing came out"
                     else:
-                        job.state, job.stage = DONE, "finished"
+                        job.state = DONE
+                        job.stage = "finished with limits" if result.warnings else "finished"
                         job.final = str(result.final) if result.final else None
                         job.width, job.height = result.width, result.height
             except Exception as exc:  # one bad scan must not kill the worker

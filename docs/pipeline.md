@@ -54,12 +54,35 @@ inpainted around.
   from a median-filtered copy, then inpaints them. This catches specks, not
   large damage.
 - **correct_fade** — stretches each channel between its 0.5 and 99.5 percentile.
-  Fading and colour casts are the same defect seen per channel, so one operation
-  fixes both. Wider percentiles are gentler; narrowing them clips more.
+  Stretches lightness between its 0.5 and 99.5 percentile for the fade, then
+  shifts the two Lab colour axes toward neutral for the cast, measuring only the
+  pixels outside the damage mask. See "tone on a damaged print" below.
 - **local_contrast** — CLAHE on the L channel. Off by default.
 - **sharpen** — unsharp mask. Off by default.
 - **denoise** — non-local means. Slow, and softens detail on prints that are not
   actually grainy.
+
+### Tone on a damaged print
+
+The obvious way to undo fading is to stretch each RGB channel to its own full
+range, which is what a scanner's "auto colour" does. On these prints it was
+measurably wrong three times over, and it was the source of the pink cast on
+every result:
+
+- The stains sit at both ends of every channel's histogram, so the damage, not
+  the photograph, decided the limits.
+- Forcing all three channels into one range does not merely remove a cast, it
+  swings past neutral into the opposite one. Across the seven test scans the
+  blue cast of −14 (mean |R−B|) came out at +7.5 — pink, and no closer to
+  neutral than it started.
+- The per-channel gains pull colours apart, which makes magenta mould louder
+  than the picture it is sitting on.
+
+Brightness and colour are now handled apart, in Lab: lightness is stretched for
+the fade, and the colour axes are shifted toward neutral by a fraction of their
+median offset, which cannot overshoot and leaves saturation alone. Both
+measurements skip the damaged pixels. On the same seven scans that takes the
+residual cast to 4.3 with saturation and sharpness unchanged.
 
 `local_contrast` and `sharpen` are opt-in because of what the first real scan
 showed: on a print with fungal damage, both amplified the damage texture far

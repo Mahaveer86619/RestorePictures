@@ -125,7 +125,9 @@ def restore_one(
         result.steps.append(f"protected {result.protected:.1%} ({faces} face(s) + hand-painted)")
 
     working = damage.repair_fine(image, report) if options.repair else image
-    working = apply_steps(working, options)
+    # Tone is measured from what survived: the stains sit at both ends of the
+    # histogram and would otherwise set the levels for the whole picture.
+    working = apply_steps(working, options, ignore=np.maximum(report.region, report.fine))
     result.steps.append("fine damage inpainted, tone corrected")
 
     io.write(working, out_dir / f"{stem}.{options.fmt}", options.quality)

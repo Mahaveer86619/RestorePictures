@@ -49,11 +49,20 @@ def _from_image(path: Path) -> Iterator[Source]:
 
 
 def load(path: Path) -> Iterator[Source]:
+    """Decode a scan, yielding nothing at all if the file cannot be read.
+
+    Callers treat "no pages" as "not a picture", so a truncated scan or a file
+    with a misleading extension is refused politely instead of raising through
+    a request handler or abandoning a whole batch.
+    """
     suffix = path.suffix.lower()
-    if suffix in PDF_SUFFIXES:
-        yield from _from_pdf(path)
-    elif suffix in IMAGE_SUFFIXES:
-        yield from _from_image(path)
+    try:
+        if suffix in PDF_SUFFIXES:
+            yield from _from_pdf(path)
+        elif suffix in IMAGE_SUFFIXES:
+            yield from _from_image(path)
+    except Exception as exc:
+        print(f"cannot read {path.name}: {type(exc).__name__}: {exc}")
 
 
 def discover(root: Path) -> list[Path]:

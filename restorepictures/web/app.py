@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import time
+import traceback
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -42,11 +43,39 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- plumbing -------------------------------------------------------
 
-    def _send(self, body: bytes, kind: str, code: int = 200) -> None:
+    def send_response(self, code, message=None) -> None:  # noqa: D102 - stdlib override
+        self._responded = True
+        super().send_response(code, message)
+
+    def _guard(self, handler) -> None:
+        """No single request may kill the server or hang the browser.
+
+        Without this an unexpected exception closed the socket with no reply, and
+        the page simply stopped working with nothing on screen to explain it.
+        """
+        self._responded = False
+        try:
+            handler()
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            pass
+        except Exception as exc:
+            traceback.print_exc()
+            if not self._responded:
+                try:
+                    self._fail(500, f"{type(exc).__name__}: {exc}")
+                except OSError:
+                    pass
+
+    def _send(self, body: bytes, kind: str, code: int = 200, cacheable: bool = False) -> None:
         self.send_response(code)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        # Image URLs carry a ?v= stamp taken from the files they were built from,
+        # so the address changes whenever the picture does and caching is safe.
+        # Everything else must never be cached, or the page shows stale results.
+        fresh = cacheable and "v=" in (urlparse(self.path).query or "")
+        self.send_header("Cache-Control",
+                         "private, max-age=31536000, immutable" if fresh else "no-store")
         self.end_headers()
         try:
             self.wfile.write(body)
@@ -85,6 +114,36 @@ class Handler(BaseHTTPRequestHandler):
         return cv2.resize(image, (int(image.shape[1] * scale), int(image.shape[0] * scale)),
                           interpolation=cv2.INTER_AREA)
 
+    def _cached_jpeg(self, key: str, stamp: float, build) -> bytes | None:
+        """Serve a downscaled preview from disk, rebuilding only when the source moves.
+
+        A full-resolution scan takes a second or more to decode, and the grid asks
+        for one per card on every refresh, which made the whole page feel broken.
+        `~` cannot occur in an item name, so it safely separates name from stamp.
+        """
+        cache = self.out_dir / "previews"
+        target = cache / f"{key}~{int(stamp)}.jpg"
+        try:
+            return target.read_bytes()
+        except OSError:
+            pass
+
+        body = build()
+        if body is None:
+            return None
+        try:
+            cache.mkdir(parents=True, exist_ok=True)
+            for stale in cache.glob(f"{key}~*.jpg"):
+                stale.unlink(missing_ok=True)
+            target.write_bytes(body)
+        except OSError:
+            pass
+        return body
+
+    @staticmethod
+    def _stamp(*paths: Path) -> float:
+        return sum(p.stat().st_mtime for p in paths if p.exists())
+
     def _auto_masks(self, name: str) -> tuple[np.ndarray, np.ndarray] | None:
         image = self._source_image(name)
         if image is None:
@@ -99,6 +158,9 @@ class Handler(BaseHTTPRequestHandler):
     # ---- GET ------------------------------------------------------------
 
     def do_GET(self) -> None:
+        self._guard(self._get)
+
+    def _get(self) -> None:
         route = self.route
 
         if route in ("/", "/index.html"):
@@ -183,15 +245,21 @@ class Handler(BaseHTTPRequestHandler):
                     for p in (mask, protect, crop_file)
                 )
 
+            raw = self.store.raw_dir / item.source
+            finished = self.finished_dir / f"{item.name}.png"
+
             items.append({
                 **item.as_dict(),
+                # Changes whenever anything the thumbnail is built from changes,
+                # which is what lets the browser cache the picture itself.
+                "stamp": int(self._stamp(raw, crop_file, final, finished)),
                 "crop": box.as_dict() if box else None,
                 "cropSize": list(box.size()) if box else None,
                 "hasMask": mask.exists(),
                 "hasProtect": protect.exists(),
                 "hasFinal": final.exists(),
                 "stale": stale,
-                "hasFinished": (self.finished_dir / f"{item.name}.png").exists(),
+                "hasFinished": finished.exists(),
                 "job": by_name.get(item.name),
             })
         items.sort(key=lambda i: (i["created"], i["name"]))
@@ -213,41 +281,49 @@ class Handler(BaseHTTPRequestHandler):
         name = safe_name(name.split("?")[0])
         wants_auto = "auto=1" in self.path
 
-        if kind == "source":
-            image = self._source_image(name)
-            if image is None:
+        if kind in ("source", "straight"):
+            raw = self.store.path_of(name)
+            if raw is None or not raw.exists():
                 self._fail(404, "scan not found")
                 return
-            self._send(io.encode(self._preview(image), ".jpg", 88), "image/jpeg")
-            return
 
-        if kind == "straight":
-            # The frame the user paints on: corners applied, rotation taken out.
-            image = self._source_image(name)
-            if image is None:
-                self._fail(404, "scan not found")
+            crop_file = cropping.path_for(self.store.mask_dir, name)
+            stamp = self._stamp(raw) if kind == "source" else self._stamp(raw, crop_file)
+
+            def build_scan() -> bytes | None:
+                image = self._source_image(name)
+                if image is None:
+                    return None
+                if kind == "straight":
+                    # The frame the user paints on: corners applied, tilt taken out.
+                    quad = cropping.load(self.store.mask_dir, name)
+                    if quad is not None:
+                        image = quad.apply(image)
+                return io.encode(self._preview(image), ".jpg", 90)
+
+            body = self._cached_jpeg(f"{name}_{kind}", stamp, build_scan)
+            if body is None:
+                self._fail(404, "cannot read that scan")
                 return
-            quad = cropping.load(self.store.mask_dir, name)
-            if quad is not None:
-                image = quad.apply(image)
-            self._send(io.encode(self._preview(image), ".jpg", 90), "image/jpeg")
+            self._send(body, "image/jpeg", cacheable=True)
             return
 
-        if kind == "finished":
-            target = self.finished_dir / f"{name}.png"
+        if kind in ("final", "finished"):
+            target = (self.finished_dir / f"{name}.png" if kind == "finished"
+                      else self.final_dir / f"{name}.{self.options.fmt}")
             if not target.exists():
-                self._fail(404, "not generated yet")
+                self._fail(404, "not generated yet" if kind == "finished" else "not restored yet")
                 return
-            self._send(io.encode(self._preview(io.read(target)), ".jpg", 92), "image/jpeg")
-            return
 
-        if kind == "final":
-            target = self.final_dir / f"{name}.{self.options.fmt}"
-            if not target.exists():
-                self._fail(404, "not processed yet")
+            def build_result() -> bytes | None:
+                image = io.read(target)
+                return None if image is None else io.encode(self._preview(image), ".jpg", 92)
+
+            body = self._cached_jpeg(f"{name}_{kind}", self._stamp(target), build_result)
+            if body is None:
+                self._fail(500, "that result cannot be read back")
                 return
-            image = io.read(target)
-            self._send(io.encode(self._preview(image), ".jpg", 90), "image/jpeg")
+            self._send(body, "image/jpeg", cacheable=True)
             return
 
         edited = self.store.mask_dir / f"{name}_{'mask' if kind == 'mask' else 'protect'}.png"
@@ -265,6 +341,9 @@ class Handler(BaseHTTPRequestHandler):
     # ---- POST -----------------------------------------------------------
 
     def do_POST(self) -> None:
+        self._guard(self._post)
+
+    def _post(self) -> None:
         route = self.route
 
         if route.startswith("/api/upload/"):
@@ -413,7 +492,11 @@ class Handler(BaseHTTPRequestHandler):
         restored = io.read(final)
         if restored is None:
             return None
-        return handoff.build(name, restored, mask_dir=self.store.mask_dir)
+        # The mask the run actually used: hand-painted marks plus detection, with
+        # protected faces taken back out. Re-detecting on the finished frame would
+        # find almost nothing, because the inpainter has already smoothed it away.
+        used = io.read(self.out_dir / f"{name}_mask.png", flags=cv2.IMREAD_GRAYSCALE)
+        return handoff.build(name, restored, mask=used, mask_dir=self.store.mask_dir)
 
     def _handoff(self, name: str) -> None:
         """Last stage: send the photograph and its damage map to an image model."""
@@ -439,7 +522,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Disposition", f'attachment; filename="{name}_for_ai.zip"')
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionAbortedError):
+                pass
             return
 
         if provider == "gemini":
@@ -506,8 +592,22 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"deleted": self.store.remove(name)})
 
 
-def serve(raw_dir: Path, out_dir: Path, final_dir: Path, finished_dir: Path, mask_dir: Path,
-          options: Options, host: str, port: int, open_browser: bool = True) -> int:
+class Server(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def handle_error(self, request, client_address) -> None:
+        # One failed request must never take the server down with it.
+        print("request failed:", traceback.format_exc().strip().splitlines()[-1])
+
+
+def make_server(raw_dir: Path, out_dir: Path, final_dir: Path, finished_dir: Path, mask_dir: Path,
+                options: Options, host: str, port: int) -> Server:
+    """Wire the handler to its directories and bind the socket.
+
+    Kept separate from `serve` so the tests can drive the real server over real
+    HTTP rather than a stand-in that could drift from it.
+    """
     for directory in (raw_dir, out_dir, final_dir, finished_dir, mask_dir):
         directory.mkdir(parents=True, exist_ok=True)
 
@@ -521,7 +621,19 @@ def serve(raw_dir: Path, out_dir: Path, final_dir: Path, finished_dir: Path, mas
     Handler.final_dir = final_dir
     Handler.finished_dir = finished_dir
 
-    server = ThreadingHTTPServer((host, port), Handler)
+    return Server((host, port), Handler)
+
+
+def serve(raw_dir: Path, out_dir: Path, final_dir: Path, finished_dir: Path, mask_dir: Path,
+          options: Options, host: str, port: int, open_browser: bool = True) -> int:
+    try:
+        server = make_server(raw_dir, out_dir, final_dir, finished_dir, mask_dir,
+                             options, host, port)
+    except OSError as exc:
+        print(f"cannot listen on {host}:{port}: {exc}")
+        print("Another copy is probably already running. Close it, or pass --port.")
+        return 1
+
     url = f"http://{host}:{port}/"
     print(f"RestorePictures UI on {url}")
     print(f"  scans     {raw_dir}")
