@@ -139,9 +139,17 @@ def restore_one(
         else:
             try:
                 working = remote.inpaint(options.inpaint_url, working, report.region)
-                result.steps.append(f"mould inpainted by the server at {options.inpaint_url}")
+                result.steps.append("mould inpainted in one pass")
             except remote.InpaintError as exc:
-                result.warnings.append(str(exc))
+                # A large frame can exhaust the card at full size; Resize still
+                # blends, unlike Crop, so it is the right thing to fall back to.
+                try:
+                    working = remote.inpaint(
+                        options.inpaint_url, working, report.region, strategy="Resize"
+                    )
+                    result.steps.append("mould inpainted at reduced size (frame too big for one pass)")
+                except remote.InpaintError:
+                    result.warnings.append(str(exc))
 
             if options.face_plugin and faces:
                 try:

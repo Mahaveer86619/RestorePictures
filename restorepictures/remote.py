@@ -68,8 +68,14 @@ def available(base_url: str) -> bool:
         return False
 
 
-def inpaint(base_url: str, image: np.ndarray, mask: np.ndarray) -> np.ndarray:
-    """Fill the white areas of mask using the model the server was started with."""
+def inpaint(base_url: str, image: np.ndarray, mask: np.ndarray, strategy: str = "Original") -> np.ndarray:
+    """Fill the white areas of mask using the model the server was started with.
+
+    `Crop` inpaints each masked region inside its own bounding box and pastes the
+    box back, which leaves hard rectangular seams wherever a hand-painted mask
+    covers a large area. `Original` processes the whole frame in one pass, so the
+    fill blends; `Resize` is the fallback when a frame is too big for the card.
+    """
     if not mask.any():
         return image
 
@@ -79,7 +85,7 @@ def inpaint(base_url: str, image: np.ndarray, mask: np.ndarray) -> np.ndarray:
             "image": _b64(image),
             "mask": _b64(mask),
             "ldm_steps": 20,
-            "hd_strategy": "Crop",
+            "hd_strategy": strategy,
             "hd_strategy_crop_trigger_size": 800,
             "hd_strategy_crop_margin": 128,
             "hd_strategy_resize_limit": 2048,
